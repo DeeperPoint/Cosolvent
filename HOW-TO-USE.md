@@ -1,27 +1,30 @@
 # How to Use Cosolvent
 
-Cosolvent is a **config-driven marketplace builder**. You describe a marketplace in a
-single `marketplace.yaml` (participant types, profile fields, discovery rules), and two
-compilers turn it into a working backend (FastAPI + Postgres/pgvector) and frontend
-(Next.js). This guide takes you from zero to a running marketplace.
+Cosolvent is a **config-driven, headless marketplace engine**. You describe a marketplace
+in a single `marketplace.yaml` (participant types, profile fields, discovery rules), and
+the compiler turns it into a working backend (FastAPI + Postgres/pgvector). This guide
+takes you from zero to a running marketplace API.
 
 > Two ways to get a `marketplace.yaml`:
 > 1. **Author it** — interactive wizard, or hand-write/edit the YAML.
 > 2. **Generate it from documents** — via the companion **CommonContext** repo (see
->    [Build from documents](#build-a-marketplace-from-documents) below and
+>    [Build from documents](#5-build-a-marketplace-from-documents) below and
 >    `../CommonContext/HOW-TO-USE.md`).
 
 ---
 
 ## 1. Prerequisites
 
-- **Python 3.12** and **Docker** (for the running stack).
+- **Python 3.11 or newer**, **Docker** (for the running stack), and a bash environment
+  (Linux, macOS or WSL) for the Makefile.
 - An **OpenRouter API key** (Claude is used to generate/enrich configs). Put it in
   `Cosolvent/.env`:
   ```
   OPENROUTER_API_KEY=sk-or-...
   # the OpenRouter key also powers embeddings for the Q&A knowledge library
-  # (openai/text-embedding-3-small, 1536-dim). A direct OpenAI key is an optional fallback:
+  # (openai/text-embedding-3-small, 1536-dim). A direct OpenAI key is optional: CommonContext
+  # uses it only as a fallback, but if it is set, the Cosolvent runtime uses it for
+  # embeddings by default.
   # OPENAI_API_KEY=sk-...
   ```
 
@@ -48,17 +51,23 @@ Everything is driven by `marketplace.yaml`. Change it → recompile → restart.
 
 ## 3. Quick start (existing config)
 
+> **Before `make up`:** `docker-compose.override.yml` is specific to one machine. Docker
+> Compose applies it automatically, so check it and remove whatever does not apply to yours.
+
 ```bash
 cd Cosolvent
 
-make validate-config   # check a marketplace.yaml is valid (defaults to marketplace.example.yaml)
+# a fresh clone has no marketplace.yaml (it is not in git), so start from the example
+[ -f marketplace.yaml ] || cp marketplace.example.yaml marketplace.yaml
+
+make validate-config   # validates marketplace.example.yaml only
 make compile           # generate backend artifacts from marketplace.yaml
-make up                # start the full stack: Postgres + Redis + API + worker
+make up                # start the full stack: Postgres, Redis, MinIO, API, worker, setup panel
 make wait-api          # wait until the API is healthy
 ```
 
 Then open:
-- API: `http://localhost:18000/api/`
+- API health: `http://localhost:18000/api/health`
 - Swagger docs: `http://localhost:18000/docs`
 - Onboarding UI: `http://localhost:18080/onboarding`
 
@@ -86,7 +95,12 @@ make gen-config SCHEMA=../../CommonContext/schemas/machinery_trade_schema.yaml
 ```
 
 ### Option C — hand-edit
-Edit `marketplace.yaml` directly, then `make validate-config` + `make compile`.
+Edit `marketplace.yaml` directly, then validate that file and compile it
+(`make validate-config` checks only the example file):
+```bash
+(cd backend && .venv/bin/python -m cli validate ../marketplace.yaml)
+make compile
+```
 
 ---
 
@@ -101,23 +115,36 @@ cd Cosolvent
 make build-from-docs           # optional: MODEL=anthropic/claude-sonnet-4.6
 ```
 
+It needs `CommonContext/.venv` (see `../CommonContext/HOW-TO-USE.md`) and
+`OPENROUTER_API_KEY`.
+
 What it does:
-1. **CommonContext**: convert every file in `inputs/` → Markdown, then synthesize one
-   domain schema (`CommonContext/schemas/generated_schema.yaml`).
-2. **CommonContext**: embed the docs → `generated_refs.jsonl` (using the same OpenRouter
-   key — `openai/text-embedding-3-small`, 1536-dim).
+1. **CommonContext**: convert the PDF, HTML, CSV and XLSX files in `inputs/` → Markdown,
+   fold them into its persistent `wiki/` (if `wiki/CONVENTIONS.md` exists), then synthesize
+   one domain schema (`CommonContext/schemas/generated_schema.yaml`).
+2. **CommonContext**: embed the documents and all wiki pages → `generated_refs.jsonl`
+   (using the same OpenRouter key — `openai/text-embedding-3-small`, 1536-dim).
 3. **Cosolvent**: generate `marketplace.yaml` from that schema.
 4. **Cosolvent**: compile the backend.
 5. **Cosolvent**: load the knowledge library into `reference_library` *(if generated and
    the stack is running)*.
 
-> The marketplace is built from **whatever is in `CommonContext/inputs/`**. For a
-> machinery marketplace, keep only machinery documents there. See
-> `../CommonContext/HOW-TO-USE.md`.
+> The schema comes from **`CommonContext/inputs/`**, but the knowledge library also includes
+> every content page in `CommonContext/wiki/`, which persists between builds. For a
+> machinery marketplace, keep only machinery documents in `inputs/`, and move wiki pages
+> from other verticals aside. See `../CommonContext/HOW-TO-USE.md`.
 
-To serve the freshly built marketplace:
+To serve the freshly built marketplace (`reset` wipes the database, so the knowledge
+library has to be loaded again):
 ```bash
 make reset && make up && make wait-api
+make load-knowledge
+```
+
+Or run the whole sequence in the right order with one command, which also **wipes the
+database**:
+```bash
+make live-from-docs            # optional: MODEL=anthropic/claude-sonnet-4.6
 ```
 
 ---
@@ -147,12 +174,12 @@ when no users are seeded.)
 
 ---
 
-## 8. Frontend (optional)
+## 8. Frontend (bring your own)
 
-```bash
-make install-frontend
-make generate-frontend     # generates a Next.js app from OpenAPI + marketplace.yaml
-```
+Cosolvent does not generate a frontend. Build one against the live API description at
+`http://localhost:18000/openapi.json` (the compiled
+`backend/openapi/generated_openapi.json` does not include every router). For a frontend
+origin other than `http://localhost:3000`, change `CORS_ORIGINS` in `docker-compose.yml`.
 
 ---
 
@@ -161,15 +188,27 @@ make generate-frontend     # generates a Next.js app from OpenAPI + marketplace.
 | Command | What it does |
 |---|---|
 | `make install` | Set up `backend/.venv` |
-| `make validate-config` | Validate a `marketplace.yaml` |
+| `make validate-config` | Validate `marketplace.example.yaml` (for your own file, see Option C above) |
 | `make wizard` | Interactive config builder |
 | `make gen-config SCHEMA=...` | Generate `marketplace.yaml` from a schema (Claude) |
 | `make build-from-docs` | Full build from `CommonContext/inputs/` (schema → marketplace → compile → knowledge) |
+| `make live-from-docs` | Build from documents, then **wipe** the database, start the stack and load knowledge |
+| `make load-knowledge` | Reload the knowledge export into the running stack |
 | `make compile` | Generate backend artifacts from `marketplace.yaml` |
+| `make compile-check` | Check generated artifacts match `marketplace.yaml` |
 | `make up` / `make down` / `make reset` | Start / stop / wipe the stack |
 | `make wait-api` | Block until the API is healthy |
+| `make bootstrap-admin ADMIN_PASSWORD=...` | Create the first admin user (`ADMIN_EMAIL` defaults to `admin@example.com`) |
 | `make logs-api` | Tail API logs |
 | `make unit` | Run backend unit tests |
+
+To load a synthetic population (watermark-checked), see `docs/population-ingest.md` and
+`docs/operations-runbook.md`.
+
+> **Known issue:** `python -m cli provision-twin` (described in the runbook) goes on to open
+> the interactive setup wizard when it finishes, including with `--dry-run`, so its exit
+> status does not reflect the provisioning result. Close the wizard without confirming;
+> confirming would write a new `marketplace.yaml` in the current directory.
 
 ---
 
