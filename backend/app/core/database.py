@@ -17,6 +17,9 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from app.core.config import settings
 from app.core.db_schema import metadata, table_for_collection
 
+# Postgres advisory-lock key that serialises schema initialisation across processes.
+SCHEMA_INIT_LOCK_KEY = 7262021
+
 _engine: AsyncEngine | None = None
 _session_factory: async_sessionmaker[AsyncSession] | None = None
 _db_proxy: "DatabaseProxy" | None = None
@@ -508,6 +511,10 @@ async def connect_db() -> None:
     _db_proxy = DatabaseProxy()
 
     async with _engine.begin() as conn:
+        # The api, setup and worker containers start together. On a fresh database two of
+        # them racing through CREATE EXTENSION / create_all fail with "duplicate key". This
+        # transaction-scoped advisory lock makes them take turns; it is released at commit.
+        await conn.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": SCHEMA_INIT_LOCK_KEY})
         await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
         await conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm"))
         await conn.run_sync(metadata.create_all)
