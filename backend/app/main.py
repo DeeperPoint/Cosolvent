@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from fastapi.routing import APIRoute
 from app.core.config import settings
 from app.core.database import close_db, connect_db
 from app.core.exceptions import register_exception_handlers
+from app.core import live
 from app.core.marketplace_config import (
     get_marketplace_config,
     load_marketplace_config,
@@ -69,6 +71,9 @@ def create_app() -> FastAPI:
 
     register_exception_handlers(application)
     register_middleware(application)
+    # Live "something changed" signals to each user's open tabs (see app/core/live.py).
+    application.add_middleware(live.LiveSignalMiddleware)
+    application.include_router(live.router)
 
     # ── lifecycle events ─────────────────────────────────────────
     @application.on_event("startup")
@@ -88,8 +93,19 @@ def create_app() -> FastAPI:
         except Exception:
             logger.exception("AI settings migration failed; continuing with defaults")
 
+        # Relay live signals from any process (API or worker) to this process's open tabs.
+        application.state.live_listener = asyncio.create_task(live.listen_forever())
+
     @application.on_event("shutdown")
     async def on_shutdown() -> None:
+        listener = getattr(application.state, "live_listener", None)
+        if listener is not None:
+            listener.cancel()
+            try:
+                await listener
+            except (asyncio.CancelledError, Exception):
+                pass
+        await live.close()
         try:
             await close_redis()
         except Exception:

@@ -6,6 +6,9 @@ from app.modules.notifications import repository as repo
 
 async def create_notification(user_id: str, notification_type: str, data: dict) -> dict:
     notif = await repo.create_notification(user_id, notification_type, data)
+    from app.core.live import publish
+
+    await publish([user_id], {"type": "notification", "notification_type": notification_type, "data": data})
     return _response(notif)
 
 

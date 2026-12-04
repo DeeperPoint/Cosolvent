@@ -91,8 +91,39 @@ User notification system.
 - Notifications created by background workers on events
 - Events: conversation request, message received, profile approved/rejected
 - Read/unread tracking
+- Every new notification is pushed to the user's open tabs (see Live updates below)
 
 **Files:** `router.py`, `service.py`, `schemas.py`, `repository.py`
+
+---
+
+## Live updates (`app/core/live.py`)
+
+One WebSocket per browser tab tells the page when something it shows has changed, so it can
+refetch without a reload. Only signals travel on the socket, never data: the page reloads
+through the normal REST endpoints, which apply every permission check.
+
+**Signals:**
+
+| Signal | Sent to | When |
+|---|---|---|
+| `{"type": "deal_changed", "deal_id": "..."}` | every party of the deal | a successful `POST/PUT/PATCH/DELETE` under `/api/deals/{id}/...` |
+| `{"type": "conversation_changed", "conversation_id": "..."}` | both participants | a successful write under `/api/conversations/{id}/...`, or a message sent over the conversation WebSocket |
+| `{"type": "notification", "notification_type": "...", "data": {...}}` | the notification's user | every new notification, including those created by the worker |
+
+Signals travel over Redis pub/sub (channel `cosolvent:live`), so the worker's notifications
+reach open tabs too. Without Redis the API still delivers its own signals in-process. Pushing
+is best effort and never fails the request behind it. Signals are sent after the response.
+
+**Protocol:**
+1. Connect to `ws:///api/live`
+2. Within 10 seconds send `{"type": "auth", "token": "session_token"}` (the token may be left
+   out when the `session_token` cookie is sent)
+3. Server replies `{"type": "connected"}`; `{"type": "ping"}` gets `{"type": "pong"}`
+4. Close code `4001`: missing or invalid session; `4400`: malformed first message
+
+A client should also refetch when the tab regains focus, to cover signals missed while
+disconnected.
 
 ---
 

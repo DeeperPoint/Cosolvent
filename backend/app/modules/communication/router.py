@@ -175,6 +175,11 @@ async def websocket_endpoint(websocket: WebSocket, conversation_id: str):
                     "message": msg,
                 }
                 await manager.broadcast(conversation_id, response)
+                # Tabs not subscribed to this conversation's socket (inbox, other pages)
+                # learn about it through /api/live.
+                from app.core.live import signal_conversation
+
+                await signal_conversation(conversation_id)
             elif data.get("type") == "ping":
                 await websocket.send_text(json.dumps({"type": "pong"}))
     except HTTPException as exc:
