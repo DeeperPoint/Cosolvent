@@ -45,6 +45,8 @@ class UserResponse(BaseModel):
 
 class DemoPersonaRequest(BaseModel):
     participant_type: str
+    # One specific synthetic persona (e.g. picked from a showcase list); random if omitted.
+    profile_id: str | None = None
 
 
 class PersonaSummary(BaseModel):

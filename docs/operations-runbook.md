@@ -42,6 +42,15 @@ Records whose watermark does not verify are rejected at import.
 | `live` | Writes allowed, sessions ephemeral. Enables persona sign-in. |
 | `full` | Fully stateful, including the acknowledgment lifecycle. |
 
+**Demo or production, never both.** `off` is production: real people only, and a
+`mode=demo` (watermarked) population import is refused. Every other value is a demo
+deployment with synthetic people only: visitors step in as a synthetic persona
+(`POST /api/auth/demo-persona`, optionally with a `profile_id`), and sign-up,
+anonymous applications, participant uploads and own-words AI intake are refused;
+only `mode=demo` populations load. Admins keep their login and uploads in both.
+`GET /api/mode` reports this (`synthetic_only`, `real_accounts`, …) for the frontend's
+banner. `docker-compose.yml` defaults to `off`; set `DEMO_MODE` explicitly for a demo.
+
 See `environment-variables.md` for the complete list.
 
 ## Running two markets from one checkout

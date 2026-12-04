@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Path, Query, Request
 from app.core import rate_limit
+from app.core.demo_policy import refuse_in_demo
 from app.core.dependencies import get_config, get_current_user, get_optional_user, require_admin
 from app.core.exceptions import AppError, ForbiddenError, TooManyRequestsError, UnauthorizedError
 from app.modules.auth import audit
@@ -71,6 +72,7 @@ async def register_extract(
     """AI-assisted registration: prose (typed, pasted, or dictated) -> pre-filled form
     fields. Stateless — nothing is saved; the applicant edits the form and submits it
     through POST /{type_slug}/register as usual."""
+    refuse_in_demo("a description in your own words")
     _validate_type(type_slug, config)
 
     ip = audit.client_ip(request)
@@ -142,6 +144,7 @@ async def extract_from_prose(
     config: MarketplaceConfig = Depends(get_config),
 ):
     """GAP-11: describe yourself in prose -> canonical fields are extracted and applied."""
+    refuse_in_demo("a description in your own words", user)
     _validate_type(type_slug, config)
     text = str(body.get("text") or "").strip()
     if len(text) < 10:

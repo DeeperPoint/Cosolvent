@@ -5,6 +5,7 @@ from io import BytesIO
 from typing import BinaryIO, cast
 
 from app.core.config import settings
+from app.core.demo_policy import refuse_in_demo
 from app.core.exceptions import AppError, ForbiddenError, NotFoundError
 from app.core.marketplace_config import MarketplaceConfig
 from app.engine.permission_engine import check_permission
@@ -27,6 +28,7 @@ async def upload_file_stream(
     category: str = "general",
     profile_id: str | None = None,
 ) -> dict:
+    refuse_in_demo("uploaded files", user)  # synthetic people only (demo_policy.py)
     normalized_privacy = _normalize_requested_privacy(privacy)
     await _ensure_private_upload_allowed(user, config, normalized_privacy)
 
@@ -98,6 +100,7 @@ async def upload_file_for_application(
     Store a file for a pending public application (no user account yet).
     Forced public privacy; reassigned to the new profile when the application is approved.
     """
+    refuse_in_demo("uploaded files")  # anonymous applications are closed in a demo anyway
     normalized_privacy = _normalize_requested_privacy("public")
     uploaded = await storage.upload_fileobj(file_obj, filename, content_type)
     try:

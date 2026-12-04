@@ -85,7 +85,9 @@ class Settings(BaseSettings):
     #   showcase — Mode 1: read-only, no DB writes, no live AI (pre-computed/cached only).
     #   live     — Mode 2: writes allowed but sessions are meant to be ephemeral (stateless).
     #   full     — Mode 3: fully stateful — the async acknowledgment lifecycle is live.
-    demo_mode: str = "off"
+    # Every value but `off` is a demo deployment: synthetic people only, no real accounts,
+    # uploads or own-words intake from participants (see app/core/demo_policy.py).
+    demo_mode: Literal["off", "showcase", "live", "full"] = "off"
 
     # If set, overrides marketplace.yaml `auth.allow_public_signup` (e.g. ALLOW_PUBLIC_SIGNUP=true for integration tests)
     allow_public_signup: bool | None = None

@@ -86,7 +86,9 @@ services:
       ALLOW_PUBLIC_APPLICATION: ${ALLOW_PUBLIC_APPLICATION:-}
       SESSION_SECRET: test-secret
       SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-false}
-      DEMO_MODE: ${DEMO_MODE:-live}
+      # off = production-like (real sign-up, uploads). Set showcase/live/full for a
+      # synthetic-only demo deployment (backend/app/core/demo_policy.py).
+      DEMO_MODE: ${DEMO_MODE:-off}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
       SYNTHETIC_WATERMARK_SECRET: ${SYNTHETIC_WATERMARK_SECRET:-change-me-synthetic}

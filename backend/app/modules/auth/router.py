@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Cookie, Depends, Header, Request, Response
 
-from app.core.config import settings
+from app.core.demo_policy import is_demo, refuse_real_accounts
 from app.core.dependencies import (
     extract_bearer_token,
     get_config,
@@ -71,6 +71,7 @@ async def signup(
     response: Response,
     config: MarketplaceConfig = Depends(get_config),
 ):
+    refuse_real_accounts()
     if not public_signup_allowed(config):
         raise ForbiddenError("Public signup is disabled")
     result = await service.signup(body.email, body.password, body.participant_type, config)
@@ -146,9 +147,9 @@ async def demo_persona(
 ):
     """Log in as a random synthetic participant of the requested type — never
     available outside demo mode (see assign_demo_persona's docstring for why)."""
-    if settings.demo_mode == "off":
+    if not is_demo():
         raise ForbiddenError("Persona assignment is only available in demo mode")
-    result = await service.assign_demo_persona(body.participant_type, config)
+    result = await service.assign_demo_persona(body.participant_type, config, body.profile_id)
     set_session_cookie(response, result["session_token"])
     return _public_auth_response(result, request)
 

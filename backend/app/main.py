@@ -195,7 +195,11 @@ def _register_routers(application: FastAPI) -> None:
 
     @application.get("/api/mode", tags=["mode"])
     async def get_mode() -> dict:
-        """Current Demo Mode staging + capabilities (Phase 6a / story-progression §11)."""
+        """Current Demo Mode staging + capabilities (Phase 6a / story-progression §11).
+
+        ``synthetic_only`` is true in every demo mode: a frontend shows a "synthetic people
+        only" banner and hides sign-up, uploads and own-words intake (core/demo_policy.py)."""
+        from app.core import demo_policy
         from app.core.config import settings
 
         mode = settings.demo_mode
@@ -204,6 +208,7 @@ def _register_routers(application: FastAPI) -> None:
             "writable": mode in ("off", "live", "full"),
             "stateful_deal_lifecycle": mode in ("off", "full"),
             "live_ai": mode in ("off", "live", "full"),
+            **demo_policy.capabilities(),
         }
 
     generated_alias_path = Path(__file__).parent / "generated" / "role_alias_router.py"

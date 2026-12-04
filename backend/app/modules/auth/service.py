@@ -95,7 +95,9 @@ async def bootstrap_admin(email: str, password: str) -> dict:
     return _auth_response(user, token)
 
 
-async def assign_demo_persona(participant_type: str, config: MarketplaceConfig) -> dict:
+async def assign_demo_persona(
+    participant_type: str, config: MarketplaceConfig, profile_id: str | None = None
+) -> dict:
     """Log the caller in as a random synthetic participant of ``participant_type`` —
     the persona-assignment mechanic for a public demo instance (CONVERGENCE.md Phase
     6a: "the system randomly selects one synthetic participant of the chosen type and
@@ -103,6 +105,9 @@ async def assign_demo_persona(participant_type: str, config: MarketplaceConfig) 
     eligible — never a real participant — and the router gates this to
     ``DEMO_MODE != "off"``: an unauthenticated "log me in as anyone" is only
     acceptable when every account it can reach is already known-synthetic.
+
+    ``profile_id`` picks one specific persona instead of a random one. It is held to the
+    same rule, so a real participant's id is refused exactly like an unknown one.
     """
     if config.get_type(participant_type) is None:
         raise NotFoundError(f"Unknown participant type: {participant_type}")
@@ -116,7 +121,14 @@ async def assign_demo_persona(participant_type: str, config: MarketplaceConfig) 
             f"No synthetic {participant_type} personas available — seed demo data first"
         )
 
-    profile = random.choice(synthetic)
+    if profile_id:
+        profile = next(
+            (p for p in synthetic if str(p.get("_id") or p.get("id")) == profile_id), None
+        )
+        if profile is None:
+            raise NotFoundError(f"No synthetic {participant_type} persona with that id")
+    else:
+        profile = random.choice(synthetic)
     user = await repo.find_user_by_id(profile["user_id"])
     if not user:
         raise NotFoundError("Persona's user account not found")
