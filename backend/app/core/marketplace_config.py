@@ -197,16 +197,52 @@ class MatchSlot(StrictModel):
     #   window_overlap    — date-range overlap / union (GAP-18: temporal
     #                       perishability, e.g. availability window vs. needed-by
     #                       window). Field value: [start, end] or {"start","end"}.
-    comparator: Literal["scalar_eq", "jaccard", "numeric_proximity", "window_overlap"] = "scalar_eq"
+    #   window_coverage   — date-range overlap / the SHORTER window: 1.0 when one side's
+    #                       window sits wholly inside the other's, so the side with the
+    #                       wider window (always available, always buying) is never marked
+    #                       down for being flexible. Same field shape as window_overlap.
+    #   answer_agreement  — answers to shared questions, stored as "<question>:<option>"
+    #                       tags (a list, or one tag): the share of questions BOTH sides
+    #                       answered where they chose the same option. A question only one
+    #                       side answered counts neither for nor against.
+    comparator: Literal[
+        "scalar_eq", "jaccard", "numeric_proximity", "window_overlap",
+        "window_coverage", "answer_agreement",
+    ] = "scalar_eq"
     weight: float = Field(ge=0.0, le=1.0)
 
 
 class HardGate(StrictModel):
-    """A mandatory condition on a candidate field; failing it excludes the match."""
+    """A mandatory condition on a candidate field; failing it excludes the match.
+
+    ``value`` fixes the rule for every searcher. ``value_field`` instead makes it each
+    searcher's own: the required value is read from that field of the SEARCHING profile,
+    and a searcher who left that field empty sets no rule (the gate passes). E.g. a buyer
+    lists the certifications it requires, and only suppliers holding all of them pass:
+    ``{field: certifications, op: covers, value_field: required_certifications}``.
+
+    ``op``:
+      equals / in / gte / lte — compare the candidate's value with the required one
+      present                 — the candidate's field is filled in (no value needed)
+      covers                  — the candidate's list holds every item of the required list
+    """
     name: str
     field: str
-    op: Literal["equals", "in", "gte", "lte", "present"] = "equals"
-    value: Any = None  # unused for op == "present"
+    op: Literal["equals", "in", "gte", "lte", "present", "covers"] = "equals"
+    value: Any = None  # unused for op == "present", or when value_field is set
+    value_field: str | None = None
+
+    @model_validator(mode="after")
+    def _one_source_of_the_required_value(self) -> "HardGate":
+        if self.value_field and self.value is not None:
+            raise ValueError(
+                f"hard_gate '{self.name}': set either value or value_field, not both"
+            )
+        if self.value_field and self.op == "present":
+            raise ValueError(
+                f"hard_gate '{self.name}': op 'present' takes no value, so value_field has no effect"
+            )
+        return self
 
 
 class BlockerRule(StrictModel):
@@ -545,6 +581,11 @@ class MarketplaceConfig(StrictModel):
                 if gate.field not in all_field_names:
                     raise ValueError(
                         f"Matching hard_gate '{gate.name}' references unknown field '{gate.field}'"
+                    )
+                if gate.value_field and gate.value_field not in all_field_names:
+                    raise ValueError(
+                        f"Matching hard_gate '{gate.name}' references unknown value_field "
+                        f"'{gate.value_field}'"
                     )
             for blocker in mp.blocker_screen:
                 if blocker.field not in all_field_names:

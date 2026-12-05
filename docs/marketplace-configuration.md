@@ -243,13 +243,17 @@ discovery:
       slots:                     # weighted soft dimensions
         - name: geography
           fields: [country]
-          comparator: scalar_eq  # scalar_eq | jaccard | numeric_proximity
+          comparator: scalar_eq  # see the comparator table below
           weight: 0.4
       hard_gates:                # mandatory conditions; failing one excludes the match
         - name: accreditation
           field: iso_17025_accredited
-          op: equals             # equals | in | gte | lte | present
+          op: equals             # equals | in | gte | lte | present | covers
           value: true
+        - name: required_certifications   # a rule each searcher sets for itself
+          field: certifications           # read from the candidate
+          op: covers
+          value_field: required_certifications  # read from the SEARCHER's profile
     per_target:                  # …optionally overridden per counterpart type
       facilitator:
         vector_weight: 1.0
@@ -260,6 +264,41 @@ must exist in a profile schema. Each match result carries a `score_breakdown`
 (the vector score, each slot's score/weight, and per-gate pass/fail with a reason)
 so the "why matched / why gated out" is fully explained by the engine — no
 scoring logic lives in the frontend.
+
+**Slot comparators** (how a slot's fields become a 0–1 score):
+
+| Comparator | Score |
+|---|---|
+| `scalar_eq` | 1 if equal, else 0 (per field, averaged) |
+| `jaccard` | set overlap of the two values (lists, or scalars as one-item sets) |
+| `numeric_proximity` | 1 − normalised absolute difference |
+| `window_overlap` | date-range overlap ÷ the union of both ranges. Field value: `[start, end]` or `{start, end}` |
+| `window_coverage` | date-range overlap ÷ the **shorter** range: 1 when one window sits inside the other, so the side with the wider window (always available, always buying) is never marked down for being flexible |
+| `answer_agreement` | for answers stored as `"<question>:<option>"` tags: the share of questions both sides answered where they chose the same option. A question only one side answered doesn't count; with none in common the field is skipped |
+
+**Hard gate ops:** `equals`, `in`, `gte`, `lte` compare the candidate's value with the
+required one; `present` needs the field filled in; `covers` needs the candidate's list
+to hold every item of the required list (the reason names what is missing).
+
+**Fixed rule or the searcher's own rule.** `value` fixes a gate for every searcher.
+`value_field` instead reads the required value from that field of the *searching*
+profile, so each searcher sets its own rule (a buyer's required certifications, a
+seller's minimum order). A searcher who leaves that field empty sets no rule, and the
+gate passes. Set `value` or `value_field`, not both; `value_field` must exist in a
+profile schema, and makes no sense with `present`.
+
+**Routes (escape hatches) can read both sides.** A route's condition is one predicate
+(`field`, `op`, `value`, like a gate) or `all: [...]` (every part must pass, never empty).
+A part may read the searcher instead of the candidate (`side: searcher`) or compare with
+the searcher's value of a field (`value_field`). A part that needs the searcher fails
+closed when the searcher's field is empty, so the gate is enforced normally:
+
+```json
+{"all": [
+  {"field": "accepts_equivalents", "op": "equals", "value": true, "side": "searcher"},
+  {"field": "certifications", "op": "in", "value": ["equivalent_cert"]}
+]}
+```
 
 ## Cross-Validation Rules
 

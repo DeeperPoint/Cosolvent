@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class AskRequest(BaseModel):
@@ -48,10 +48,22 @@ class GapSignalList(BaseModel):
 # ── Escape hatches (GAP-14 conditional gates) ─────────────────────────────────
 
 class EscapeHatchCondition(BaseModel):
-    """Alternative-compliance predicate — same shape/semantics as a HardGate."""
-    field: str
-    op: str = Field(default="equals", pattern="^(equals|in|gte|lte|present)$")
+    """Alternative-compliance predicate — same shape/semantics as a HardGate, plus
+    two-sided forms: ``all`` (every sub-condition must pass), ``side="searcher"``
+    (read ``field`` from the searching profile) and ``value_field`` (compare against
+    the searcher's value of that field). See matching._condition_passes."""
+    field: str | None = None
+    op: str = Field(default="equals", pattern="^(equals|in|gte|lte|present|covers)$")
     value: object | None = None
+    side: str = Field(default="candidate", pattern="^(candidate|searcher)$")
+    value_field: str | None = None
+    all: list[EscapeHatchCondition] | None = None
+
+    @model_validator(mode="after")
+    def _field_or_all(self) -> EscapeHatchCondition:
+        if not self.all and not self.field:
+            raise ValueError("an escape-hatch condition needs `field` or a non-empty `all`")
+        return self
 
 
 class EscapeHatchCreate(BaseModel):

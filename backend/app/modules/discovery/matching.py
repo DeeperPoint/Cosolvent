@@ -160,7 +160,9 @@ async def suggested_matches(
             modifier_detail[modifier.name] = {"applied": applied, "bonus": bonus}
         composite = min(composite, 1.0)
 
-        gate_results = _evaluate_gates(cand_fields, match_profile.hard_gates, hatches_by_gate)
+        gate_results = _evaluate_gates(
+            cand_fields, match_profile.hard_gates, hatches_by_gate, self_fields
+        )
         entry["score"] = round(composite, 6)
         entry["score_breakdown"] = {
             "vector": round(vector_score, 6),
@@ -377,8 +379,39 @@ def _pair_score(comparator: str, a: Any, b: Any) -> float | None:
         union_start, union_end = min(a_start, b_start), max(a_end, b_end)
         union_days = (union_end - union_start).days + 1
         return overlap_days / union_days if union_days > 0 else 0.0
+    if comparator == "window_coverage":
+        # Overlap measured against the SHORTER window: "the need falls inside the time I'm
+        # available" is a full fit however much wider my availability is. Dividing by the
+        # union (window_overlap) marks the flexible side down for being flexible.
+        ra, rb = _to_date_range(a), _to_date_range(b)
+        if ra is None or rb is None:
+            return None
+        (a_start, a_end), (b_start, b_end) = ra, rb
+        overlap_days = max(0, (min(a_end, b_end) - max(a_start, b_start)).days + 1)
+        shorter_days = min((a_end - a_start).days, (b_end - b_start).days) + 1
+        return overlap_days / shorter_days if shorter_days > 0 else 0.0
+    if comparator == "answer_agreement":
+        agree, both = answer_agreement(a, b)
+        return agree / both if both else None
     # scalar_eq (default)
     return 1.0 if a == b else 0.0
+
+
+def answer_agreement(a: Any, b: Any) -> tuple[int, int]:
+    """(questions answered alike, questions both sides answered) for answers stored as
+    "<question>:<option>" tags. A tag without ":" is ignored; if one side lists the same
+    question twice, its last answer counts."""
+    def by_question(v: Any) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for tag in (v if isinstance(v, list) else [v] if v else []):
+            question, _, option = str(tag).partition(":")
+            if question and option:
+                out[question] = option
+        return out
+
+    qa, qb = by_question(a), by_question(b)
+    both = set(qa) & set(qb)
+    return sum(1 for q in both if qa[q] == qb[q]), len(both)
 
 
 def _slot_score(comparator: str, source_fields: dict[str, Any], cand_fields: dict[str, Any],
@@ -405,6 +438,11 @@ def _apply_op(val: Any, field: str, op: str, value: Any) -> tuple[bool, str]:
         allowed = value if isinstance(value, list) else [value]
         vals = val if isinstance(val, list) else [val]
         return (any(v in allowed for v in vals)), f"{field} must be one of {allowed} (got {val!r})"
+    if op == "covers":
+        need = {str(v) for v in (value if isinstance(value, list) else [value]) if v not in (None, "")}
+        have = {str(v) for v in (val if isinstance(val, list) else [val]) if v not in (None, "")}
+        missing = sorted(need - have)
+        return (not missing), f"{field} is missing {', '.join(missing)}"
     if op in ("gte", "lte"):
         nv, gv = _num(val), _num(value)
         if nv is None or gv is None:
@@ -414,17 +452,55 @@ def _apply_op(val: Any, field: str, op: str, value: Any) -> tuple[bool, str]:
     return True, ""
 
 
-def _check_gate(val: Any, gate: Any) -> tuple[bool, str]:
-    return _apply_op(val, gate.field, gate.op, gate.value)
+def gate_applies(gate: Any, self_fields: dict[str, Any] | None) -> bool:
+    """A searcher-owned rule (``value_field``) applies only when the searcher has set it.
+    With no searcher to read (a one-sided check), such a rule can't be judged, so it is
+    not applied."""
+    value_field = getattr(gate, "value_field", None)
+    if not value_field:
+        return True
+    return (self_fields or {}).get(value_field) not in (None, "", [])
 
 
-def _condition_passes(cand_fields: dict[str, Any], condition: dict[str, Any]) -> bool:
-    """Does a candidate satisfy an escape-hatch's alternative-compliance predicate?"""
+def _check_gate(
+    val: Any, gate: Any, self_fields: dict[str, Any] | None = None
+) -> tuple[bool, str]:
+    if not gate_applies(gate, self_fields):
+        return True, ""
+    value_field = getattr(gate, "value_field", None)
+    value = (self_fields or {}).get(value_field) if value_field else gate.value
+    return _apply_op(val, gate.field, gate.op, value)
+
+
+def _condition_passes(
+    cand_fields: dict[str, Any],
+    condition: dict[str, Any],
+    self_fields: dict[str, Any] | None = None,
+) -> bool:
+    """Does a candidate satisfy an escape-hatch's alternative-compliance predicate?
+
+    A route can depend on both sides of the pair (e.g. "this buyer accepts an equivalent
+    certificate AND the supplier holds one in the buyer's category"), so a condition may be:
+      - ``all``: a non-empty list of sub-conditions, every one of which must pass;
+      - ``side: "searcher"``: read ``field`` from the searching profile, not the candidate;
+      - ``value_field``: compare against the searcher's value of that field instead of
+        the literal ``value``.
+    With no searcher fields (or the searcher lacking a referenced field) such a predicate
+    fails closed, so the gate is enforced normally."""
+    self_fields = self_fields or {}
+    if condition.get("all") is not None:
+        subs = condition.get("all") or []
+        return bool(subs) and all(_condition_passes(cand_fields, c, self_fields) for c in subs)
     field = condition.get("field")
     if not field:
         return False
-    passed, _ = _apply_op(cand_fields.get(field), field, condition.get("op", "equals"),
-                          condition.get("value"))
+    source = self_fields if condition.get("side") == "searcher" else cand_fields
+    value = condition.get("value")
+    if condition.get("value_field"):
+        value = self_fields.get(condition["value_field"])
+        if value in (None, "", []):
+            return False
+    passed, _ = _apply_op(source.get(field), field, condition.get("op", "equals"), value)
     return passed
 
 
@@ -445,20 +521,25 @@ def _evaluate_gates(
     cand_fields: dict[str, Any],
     gates: list[Any],
     hatches_by_gate: dict[str, list[dict[str, Any]]] | None = None,
+    self_fields: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Evaluate every hard gate against a candidate's fields. A failed gate is
     re-checked against any active escape hatches for that gate (GAP-14): if the
     candidate satisfies a hatch's alternative-compliance condition, the gate is
     *unlocked* (passed, with the hatch's rationale) instead of excluding the match.
-    A gate that is neither satisfied nor unlocked carries a human-readable reason."""
+    A gate that is neither satisfied nor unlocked carries a human-readable reason.
+    ``self_fields`` (the searching profile) is needed for searcher-owned rules
+    (``value_field``) and two-sided hatch conditions; without it those don't apply."""
     hatches_by_gate = hatches_by_gate or {}
     out: list[dict[str, Any]] = []
     for gate in gates:
-        passed, reason = _check_gate(cand_fields.get(gate.field), gate)
+        passed, reason = _check_gate(cand_fields.get(gate.field), gate, self_fields)
         entry: dict[str, Any] = {"name": gate.name, "field": gate.field, "passed": passed,
                                  "reason": None}
         if not passed:
-            unlocked_by = _first_unlocking_hatch(cand_fields, hatches_by_gate.get(gate.name, []))
+            unlocked_by = _first_unlocking_hatch(
+                cand_fields, hatches_by_gate.get(gate.name, []), self_fields
+            )
             if unlocked_by is not None:
                 entry.update(passed=True, unlocked=True, unlocked_by=unlocked_by,
                              reason=None, blocked_reason=reason)
@@ -483,14 +564,16 @@ def _is_citable_hatch(hatch: dict[str, Any]) -> bool:
 
 
 def _first_unlocking_hatch(
-    cand_fields: dict[str, Any], hatches: list[dict[str, Any]]
+    cand_fields: dict[str, Any],
+    hatches: list[dict[str, Any]],
+    self_fields: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """The first escape hatch (if any) whose condition the candidate satisfies and
     whose route is cited and confirmed (see ``_is_citable_hatch``)."""
     for hatch in hatches:
         if not _is_citable_hatch(hatch):
             continue
-        if _condition_passes(cand_fields, hatch.get("condition", {})):
+        if _condition_passes(cand_fields, hatch.get("condition", {}), self_fields):
             return {
                 "hatch_id": hatch.get("id"),
                 "rationale": hatch.get("rationale", ""),
