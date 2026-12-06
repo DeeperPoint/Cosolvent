@@ -20,6 +20,29 @@ ADMIN_PASSWORD = "ChangeMe123!"
 USER_PASSWORD = "UserPass123!"
 
 
+async def _approved_producer(client, admin, farm_name: str) -> dict:
+    """Sign up a producer, submit its profile and have the admin approve it."""
+    auth = await signup_user(
+        client,
+        email=random_email("producer"),
+        password=USER_PASSWORD,
+        participant_type="producer",
+    )
+    submitted = await register_update_submit(
+        client,
+        "producer",
+        {"farm_name": farm_name, "country": "Canada", "primary_crops": ["Wheat"]},
+    )
+    assert submitted["status"] == "pending_review"
+    apps = await admin.get("/api/admin/applications", params={"status": "pending"})
+    apps.raise_for_status()
+    app = next((a for a in apps.json() if a.get("user_id") == auth["user_id"]), None)
+    assert app, "Expected a pending application for the producer"
+    approved = await admin.post(f"/api/admin/applications/{app['id']}/approve")
+    approved.raise_for_status()
+    return auth
+
+
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_auth_onboarding_admin_discovery_and_communication_roundtrip():
@@ -31,6 +54,7 @@ async def test_auth_onboarding_admin_discovery_and_communication_roundtrip():
     buyer = new_client(base_url)
     anonymous = new_client(base_url)
     intruder = new_client(base_url)
+    second_producer = new_client(base_url)
 
     try:
         await bootstrap_or_login_admin(admin, ADMIN_EMAIL, ADMIN_PASSWORD)
@@ -150,18 +174,32 @@ async def test_auth_onboarding_admin_discovery_and_communication_roundtrip():
         send_message.raise_for_status()
         first_message_id = send_message.json()["id"]
 
-        create_conv_2 = await buyer.post(
+        # One conversation per pair: asking again returns the same thread.
+        same_pair = await buyer.post(
             "/api/conversations",
             json={
                 "receiver_user_id": producer_auth["user_id"],
                 "initial_message": "Second thread",
             },
         )
+        same_pair.raise_for_status()
+        assert same_pair.json()["id"] == conv_id
+
+        # A second thread needs a second counterparty.
+        second_producer_auth = await _approved_producer(second_producer, admin, "South Field Farm")
+        create_conv_2 = await buyer.post(
+            "/api/conversations",
+            json={
+                "receiver_user_id": second_producer_auth["user_id"],
+                "initial_message": "Second thread",
+            },
+        )
         create_conv_2.raise_for_status()
         conv_2 = create_conv_2.json()
         conv_id_2 = conv_2["id"]
+        assert conv_id_2 != conv_id
         if conv_2["status"] == "pending":
-            accept_conv_2 = await producer.post(f"/api/conversations/{conv_id_2}/accept")
+            accept_conv_2 = await second_producer.post(f"/api/conversations/{conv_id_2}/accept")
             accept_conv_2.raise_for_status()
 
         second_message = await buyer.post(
@@ -217,3 +255,4 @@ async def test_auth_onboarding_admin_discovery_and_communication_roundtrip():
         await buyer.aclose()
         await anonymous.aclose()
         await intruder.aclose()
+        await second_producer.aclose()
