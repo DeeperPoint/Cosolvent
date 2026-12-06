@@ -64,6 +64,14 @@ async def demo_open(caller: dict[str, Any], config: MarketplaceConfig) -> dict[s
             p for p in profiles
             if p.get("is_synthetic") and p.get("user_id") and p["user_id"] != caller["_id"]
         ]
+        # Only a counterparty the caller could actually deal with (no matching rule
+        # blocks the pair), so the walkthrough never opens onto a refusal.
+        caller_profile = await profiles_repo.get_profile_by_user(caller["_id"])
+        if caller_profile is not None:
+            from app.modules.discovery.matching import pair_block_reason
+
+            me: dict[str, Any] = caller_profile
+            synthetic = [p for p in synthetic if not await pair_block_reason(config, me, p)]
         if not synthetic:
             continue
         profile = random.choice(synthetic)
@@ -281,6 +289,29 @@ async def _compose_and_publish(
 
 
 # ── creation ──────────────────────────────────────────────────────────────────
+PAIR_BLOCKED = (
+    "A matching rule blocks this pair and no approved route covers it, so a deal can't start."
+)
+
+
+async def _blocked_pair_among(parties: list[dict[str, Any]], config: MarketplaceConfig) -> bool:
+    """True if any two principals with profiles are a pair matching would block.
+    The reason is logged, never returned: the blocker screen must not reveal who failed it."""
+    from app.modules.discovery.matching import pair_block_reason
+    from app.modules.profiles.repository import get_profile_by_user
+
+    found = [await get_profile_by_user(p["user_id"]) for p in parties]
+    profiles: list[dict[str, Any]] = [pp for pp in found if pp]
+    for i in range(len(profiles)):
+        for j in range(i + 1, len(profiles)):
+            reason = await pair_block_reason(config, profiles[i], profiles[j])
+            if reason:
+                logger.info("deal refused: pair %s/%s blocked (%s)",
+                            profiles[i].get("_id"), profiles[j].get("_id"), reason)
+                return True
+    return False
+
+
 async def create_deal(user: dict[str, Any], body: Any, config: MarketplaceConfig) -> dict[str, Any]:
     parties: list[dict[str, Any]]
 
@@ -318,6 +349,11 @@ async def create_deal(user: dict[str, Any], body: Any, config: MarketplaceConfig
 
     if len({p["user_id"] for p in parties}) < 2:
         raise AppError("A deal needs at least two distinct principals", 400)
+
+    # A pair a matching rule blocks, from EITHER side and with no approved route, can't
+    # start a deal whoever asks (a rule often sits on one side's matching only).
+    if await _blocked_pair_among(parties, config):
+        raise ForbiddenError(PAIR_BLOCKED)
 
     deal_doc = {
         "status": "active",

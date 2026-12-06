@@ -9,7 +9,7 @@ from app.modules.auth import audit
 from app.core.marketplace_config import MarketplaceConfig
 from app.modules.auth.signup_policy import public_application_allowed
 from app.modules.discovery import matching as discovery_matching
-from app.modules.discovery.schemas import SuggestedMatchesResponse
+from app.modules.discovery.schemas import MatchReportResponse, SuggestedMatchesResponse
 from app.modules.profiles import service
 from app.modules.profiles.register_helpers import ensure_role_matches_route
 from app.modules.profiles.register_request import parse_anonymous_register, parse_authenticated_register_body
@@ -252,4 +252,23 @@ async def suggested_matches(
         target_type=target_type,
         limit=limit,
         min_score=min_score,
+    )
+
+
+@router.get(
+    "/{type_slug}/{profile_id}/match-report/{candidate_id}",
+    response_model=MatchReportResponse,
+)
+async def match_report(
+    type_slug: str = Path(...),
+    profile_id: str = Path(...),
+    candidate_id: str = Path(...),
+    user: dict = Depends(get_current_user),
+    config: MarketplaceConfig = Depends(get_config),
+):
+    """One pair from both sides: the candidate as you score it, and you as the
+    candidate's own matching would score you. Owner or admin only."""
+    _validate_type(type_slug, config)
+    return await discovery_matching.match_report(
+        config, profile_id=profile_id, type_slug=type_slug, viewer=user, candidate_id=candidate_id,
     )

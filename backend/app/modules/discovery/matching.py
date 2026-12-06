@@ -21,6 +21,7 @@ from app.core.exceptions import AppError, ForbiddenError, NotFoundError, Service
 from app.core.marketplace_config import MarketplaceConfig
 from app.engine.visibility_engine import filter_fields_for_discovery
 from app.modules.discovery import vector_service
+from app.modules.discovery.match_story import build_match_story
 from app.modules.knowledge import active_escape_hatches, maybe_record_gate_gap
 from app.modules.profiles import repository as profiles_repo
 
@@ -214,6 +215,12 @@ async def suggested_matches(
     results.sort(key=lambda r: (-r["score"], r["id"]))
     gated.sort(key=lambda r: (-r["score"], r["id"]))
 
+    # A plain-words "why this match" for every scored pair (match_story.py): built from
+    # the breakdown above and fields both sides may see, no LLM call.
+    if match_profile is not None:
+        for entry in results + gated:
+            entry["story"] = build_match_story(config, type_slug, self_fields, entry)
+
     out: dict[str, Any] = {
         "results": results,
         "total": len(results),
@@ -222,6 +229,117 @@ async def suggested_matches(
     if match_profile is not None:
         out["gated"] = gated
     return out
+
+
+async def match_report(
+    config: MarketplaceConfig,
+    *,
+    profile_id: str,
+    type_slug: str,
+    viewer: dict[str, Any],
+    candidate_id: str,
+) -> dict[str, Any]:
+    """One pair seen from both sides.
+
+    ``forward`` is the candidate as the viewer's own suggested_matches scores it.
+    ``inverse`` is the viewer's profile as the candidate's own matching would score it:
+    the same engine run from the other side, so asymmetries (a rule only one side has, a
+    route that reads the other side) show up honestly. The inverse is computed as the
+    candidate's owner, but it carries only the viewer's own fields, scores and gate
+    outcomes; a rule the candidate set for itself (``value_field``) is reported without
+    the candidate's requirement values, which may be private.
+    """
+    forward_all = await suggested_matches(
+        config, profile_id=profile_id, type_slug=type_slug, viewer=viewer,
+        limit=MAX_LIMIT, min_score=0.0,
+    )
+    forward = next(
+        (e for e in forward_all["results"] + (forward_all.get("gated") or [])
+         if e["id"] == candidate_id),
+        None,
+    )
+    if forward is None:
+        raise NotFoundError("This pair is not a match (screened out or not indexed)")
+
+    inverse = None
+    cand = await profiles_repo.get_profile_by_id(candidate_id)
+    if cand and cand.get("status") == "active":
+        cand_type = cand["participant_type"]
+        try:
+            inverse_all = await suggested_matches(
+                config, profile_id=candidate_id, type_slug=cand_type,
+                viewer={"_id": cand["user_id"], "role": "user"}, target_type=type_slug,
+                limit=MAX_LIMIT, min_score=0.0,
+            )
+        except AppError:
+            inverse_all = {"results": [], "gated": []}
+        inverse = next(
+            (e for e in inverse_all["results"] + (inverse_all.get("gated") or [])
+             if e["id"] == profile_id),
+            None,
+        )
+        if inverse is not None:
+            inverse = _redact_searcher_requirements(config, inverse, cand_type)
+    return {"forward": forward, "inverse": inverse}
+
+
+def _redact_searcher_requirements(
+    config: MarketplaceConfig, entry: dict[str, Any], searcher_type: str
+) -> dict[str, Any]:
+    """Strip the searcher's own requirement values from an entry shown to the candidate."""
+    profile = config.discovery.matching.profile_for(entry.get("participant_type", ""))
+    own_rules = {g.name for g in (profile.hard_gates if profile else []) if g.value_field}
+    if not own_rules:
+        return entry
+    pt = config.get_type(searcher_type)
+    who = (pt.name if pt else searcher_type).lower()
+    neutral = f"doesn't meet this {who}'s own requirement"
+    gates = []
+    for g in (entry.get("score_breakdown", {}) or {}).get("gates", []) or []:
+        if g.get("name") in own_rules:
+            g = {**g, "reason": neutral if g.get("reason") else None,
+                 "blocked_reason": neutral if g.get("blocked_reason") else None}
+        gates.append(g)
+    out = {**entry, "score_breakdown": {**entry.get("score_breakdown", {}), "gates": gates}}
+    story = entry.get("story")
+    if story:
+        own_blocked = sum(1 for g in gates if g.get("name") in own_rules and not g.get("passed"))
+        kept = [b for b in story.get("blocked", []) if not b.startswith("Your own requirement")]
+        out["story"] = {**story, "blocked": kept + [f"This {who}'s own requirement isn't met."] * min(own_blocked, 1)}
+        route = story.get("route")
+        if route and route.get("gate") in own_rules:
+            out["story"]["route"] = {**route, "would_have_blocked": neutral}
+    return out
+
+
+async def pair_block_reason(
+    config: MarketplaceConfig, profile_a: dict[str, Any], profile_b: dict[str, Any]
+) -> str | None:
+    """Why this pair can't deal, checked from BOTH sides, or None.
+
+    A hard rule often sits on one side's matching only (a buyer's certification rule
+    screens suppliers; the suppliers' matching has no such rule), so a pair either side's
+    matching blocks must stay blocked whoever starts the deal. The blocker screen counts
+    too. Approved routes (escape hatches) still unlock, exactly as in matching. The
+    reason is for logs and admins: callers facing a participant should not repeat it."""
+    hatches = None
+    for searcher, candidate in ((profile_a, profile_b), (profile_b, profile_a)):
+        profile = config.discovery.matching.profile_for(candidate.get("participant_type", ""))
+        if profile is None:
+            continue
+        s_fields = searcher.get("fields", {}) or {}
+        c_fields = candidate.get("fields", {}) or {}
+        if _blocked_by_screen(s_fields, c_fields, profile.blocker_screen):
+            return "screened out"
+        if not profile.hard_gates:
+            continue
+        if hatches is None:
+            hatches = await active_escape_hatches()
+        failed = [g for g in _evaluate_gates(c_fields, profile.hard_gates, hatches, s_fields)
+                  if not g["passed"]]
+        if failed:
+            return failed[0].get("reason") or failed[0]["name"]
+    return None
 
 
 def _resolve_target_type(

@@ -19,6 +19,15 @@ from app.modules.deals import service
 FIXTURES = Path(__file__).parent.parent / "test_config"
 
 
+@pytest.fixture(autouse=True)
+def _caller_has_no_profile():
+    """demo_open skips counterparties a matching rule blocks for the caller's profile
+    (covered in test_match_story_and_coverage.py); these tests are about which side it
+    picks, so the caller has no profile and nothing is filtered."""
+    with patch("app.modules.profiles.repository.get_profile_by_user", new=AsyncMock(return_value=None)):
+        yield
+
+
 def _cfg():
     # candidate=supply, employer=demand, recruiter=facilitator
     return load_marketplace_config(FIXTURES / "talent.yaml")

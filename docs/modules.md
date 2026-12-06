@@ -78,8 +78,19 @@ Search and discovery combining keyword matching with vector similarity.
 - Vector search via Pinecone (when enabled)
 - Results filtered by viewer visibility tier
 - Profiles indexed in background worker
+- With a `discovery.matching` profile, every suggested match carries a `story`: a plain-words
+  "why this match" (`headline`, `points`, the approved `route` if one unlocked it, and the
+  `blocked` rules in words). Built from the score breakdown and fields both sides may see,
+  no LLM call; all wording comes from field labels, slot names and participant type names
+  (`match_story.py`)
+- `GET /api/profiles/{type}/{id}/match-report/{candidate_id}` shows one pair from both
+  sides: `forward` (how you score them) and `inverse` (how their own matching scores you).
+  The inverse never shows the other side's own requirement values
+- A pair a matching rule blocks from **either** side (blocker screen or a hard gate with no
+  approved route) can't start a deal, whoever asks; the refusal doesn't say which rule
+  (`matching.pair_block_reason`). The demo deal opener skips such pairs
 
-**Files:** `router.py`, `service.py`, `schemas.py`, `repository.py`, `vector_service.py`, `indexer.py`
+**Files:** `router.py`, `service.py`, `schemas.py`, `repository.py`, `vector_service.py`, `indexer.py`, `matching.py`, `match_story.py`, `coverage.py`
 
 ---
 
@@ -157,5 +168,15 @@ Complete operations console for marketplace management.
 - AI/LLM management: models, settings, prompts, documents
 - FAQ CRUD with sort ordering and active/inactive status
 - Admin AI endpoints mirror `/api/ai/*` under `/api/admin/ai/*` for a unified admin namespace
+- Rule coverage (`discovery/coverage.py`), computed with the matching engine's own checks:
+  - `GET /api/admin/gate-coverage`: per hard gate, how many candidates it blocks (by the
+    gated field's value), how many each route unlocks, and how many stay blocked. A rule a
+    searcher sets for itself counts only for the searchers who set it
+  - `POST /api/admin/escape-hatches/preview`: the same, plus what a draft route would newly
+    unlock, before it is saved
+  - `POST /api/admin/escape-hatches/{id}/evidence`: confirm or refute a route's evidence
+    (and record its citation); only a cited, confirmed route unlocks a gate
+  - `GET /api/admin/analytics/reach`: how many counterparties actually rank each profile,
+    in bands. Runs one match per active searcher, so it is slow on a large market
 
 **Files:** `router.py`, `service.py`, `schemas.py`, `repository.py`

@@ -86,6 +86,17 @@ class EscapeHatchCreate(BaseModel):
     evidence_status: str = Field(default="unconfirmed", pattern="^(confirmed|unconfirmed|refuted)$")
 
 
+class EscapeHatchEvidenceUpdate(BaseModel):
+    evidence_status: str = Field(pattern="^(confirmed|unconfirmed|refuted)$")
+    granting_authority: str | None = None
+
+
+class EscapeHatchPreview(BaseModel):
+    """A route not yet saved: how many blocked candidates would it unlock?"""
+    gate_name: str
+    condition: EscapeHatchCondition
+
+
 class EscapeHatch(BaseModel):
     id: str
     gate_name: str

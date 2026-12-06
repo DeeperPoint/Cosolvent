@@ -5,6 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Query
 
 from app.core.dependencies import get_config, require_admin
+from app.core.exceptions import NotFoundError
 from app.core.marketplace_config import MarketplaceConfig
 from app.modules.admin import service
 from app.modules.admin.schemas import (
@@ -17,7 +18,11 @@ from app.modules.admin.schemas import (
 )
 from app.modules.ai.schemas import LLMSettingsUpdate, PromptUpdate, ProviderValidateRequest
 from app.modules.analytics.schemas import MarketOverview, MatchDensity
-from app.modules.knowledge.schemas import EscapeHatchCreate
+from app.modules.knowledge.schemas import (
+    EscapeHatchCreate,
+    EscapeHatchEvidenceUpdate,
+    EscapeHatchPreview,
+)
 from app.modules.showcase.schemas import PrecomputeRunResult
 
 router = APIRouter()
@@ -74,6 +79,55 @@ async def create_escape_hatch_route(
     if body.source_gap_id:
         await set_gap_status(body.source_gap_id, "resolved")
     return {"id": hatch_id}
+
+
+@router.post("/escape-hatches/{hatch_id}/evidence")
+async def set_escape_hatch_evidence_route(
+    hatch_id: str, body: EscapeHatchEvidenceUpdate, user: dict = Depends(require_admin)
+):
+    """Confirm (or refute) a route's evidence. Only a cited, confirmed route unlocks gates."""
+    from app.modules.knowledge import set_escape_hatch_evidence
+
+    ok = await set_escape_hatch_evidence(hatch_id, body.evidence_status, body.granting_authority)
+    if not ok:
+        raise NotFoundError("Escape hatch not found")
+    return {"updated": True}
+
+
+@router.post("/escape-hatches/preview")
+async def preview_escape_hatch_route(
+    body: EscapeHatchPreview,
+    user: dict = Depends(require_admin),
+    config: MarketplaceConfig = Depends(get_config),
+):
+    """What a draft route would unlock, before it is saved. Nothing is written."""
+    from app.modules.discovery.coverage import gate_coverage
+
+    draft = {"gate_name": body.gate_name, "condition": body.condition.model_dump(exclude_none=True)}
+    return await gate_coverage(config, draft=draft)
+
+
+@router.get("/gate-coverage")
+async def gate_coverage_route(
+    user: dict = Depends(require_admin),
+    config: MarketplaceConfig = Depends(get_config),
+):
+    """Who each hard gate blocks, by the gated field's value, and who each route unlocks."""
+    from app.modules.discovery.coverage import gate_coverage
+
+    return await gate_coverage(config)
+
+
+@router.get("/analytics/reach")
+async def market_reach_route(
+    user: dict = Depends(require_admin),
+    config: MarketplaceConfig = Depends(get_config),
+):
+    """Engine-scored reach: how many counterparties actually rank each profile.
+    Runs one match per active searcher, so it is slow on a large market."""
+    from app.modules.discovery.coverage import market_reach
+
+    return await market_reach(config)
 
 
 @router.post("/escape-hatches/{hatch_id}/deactivate")

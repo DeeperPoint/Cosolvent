@@ -652,6 +652,27 @@ async def active_escape_hatches(vertical: str | None = None) -> dict[str, list[d
     return grouped
 
 
+async def set_escape_hatch_evidence(
+    hatch_id: str, evidence_status: str, granting_authority: str | None = None
+) -> bool:
+    """A curator's verdict on a route's evidence: ``confirmed`` lets a cited route
+    unlock gates, ``refuted``/``unconfirmed`` stops it. Optionally records the citation
+    at the same time, since confirming an uncited route would still not unlock anything."""
+    try:
+        hatch_uuid = uuid.UUID(hatch_id)
+    except ValueError:
+        return False
+    values: dict[str, Any] = {"evidence_status": evidence_status}
+    if granting_authority:
+        values["granting_authority"] = granting_authority
+    async with session_scope() as session:
+        result = await session.execute(
+            update(escape_hatches).where(escape_hatches.c.id == hatch_uuid).values(**values)
+        )
+        await session.commit()
+    return bool(getattr(result, "rowcount", 0))
+
+
 async def set_escape_hatch_status(hatch_id: str, status: str) -> bool:
     async with session_scope() as session:
         result = await session.execute(
