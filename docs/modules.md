@@ -94,6 +94,29 @@ Search and discovery combining keyword matching with vector similarity.
 
 ---
 
+## Deals (`app/modules/deals/`)
+
+Deal assembly: a chain of immutable story versions the parties acknowledge, stage by stage,
+up to a non-binding Deal Brief.
+
+**Key behavior:**
+- Parties are anonymous at the first stage and named past it (`profiles/labels.py`, set by
+  `story_progression.party_label_fields`); stage words come from `story_progression.stage_labels`
+- Optional opening review (`story_progression.opening_review_by`): the opening story waits for
+  the party it is about, who may strike lines (`POST /api/deals/{id}/opening/approve`)
+- A pair a matching rule blocks from either side can't start a deal; an approved route the
+  pair depends on is recorded on the deal (`route`) and stated in the brief with its to-dos
+- Every brief of a deal with a synthetic party is stamped SYNTHETIC when read
+- A settled matter can be reopened after handoff (the deal goes back to active); closed and
+  cancelled deals can't
+- Notifications: `deal_created`, `deal_opening_review`, `deal_reopened`, `deal_handoff`,
+  `deal_cancelled`, plus the version and milestone events
+- The deal view adds `stage_label`, `synthetic`, and `party_labels` once identities are revealed
+
+**Files:** `router.py`, `service.py`, `schemas.py`, `repository.py`, `composer.py`, `story.py`
+
+---
+
 ## Notifications (`app/modules/notifications/`)
 
 User notification system.

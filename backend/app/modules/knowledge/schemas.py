@@ -84,6 +84,9 @@ class EscapeHatchCreate(BaseModel):
     # provision valid under one edition may not survive the next.
     edition: str | None = None
     evidence_status: str = Field(default="unconfirmed", pattern="^(confirmed|unconfirmed|refuted)$")
+    # What the route still requires of the two sides once it lets a pair through (e.g.
+    # "file the equivalence certificate"). Carried onto the deal and listed in its brief.
+    requires: list[str] | None = None
 
 
 class EscapeHatchEvidenceUpdate(BaseModel):

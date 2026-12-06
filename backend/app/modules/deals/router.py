@@ -15,6 +15,7 @@ from app.core.exceptions import ForbiddenError
 from app.core.marketplace_config import MarketplaceConfig
 from app.modules.deals import service
 from app.modules.deals.schemas import (
+    ApproveOpeningRequest,
     ConsentRequest,
     CreateDealRequest,
     FacilitatorSearchRequest,
@@ -79,6 +80,18 @@ async def respond(
 ):
     """Acknowledge / annotate / correct the current story version (hash-pinned)."""
     return await service.respond(deal_id, user, body, config)
+
+
+@router.post("/{deal_id}/opening/approve")
+async def approve_opening(
+    body: ApproveOpeningRequest,
+    deal_id: str = Path(...),
+    user: dict = Depends(get_current_user),
+    config: MarketplaceConfig = Depends(get_config),
+):
+    """The party the opening story is about approves it, minus any struck lines, before
+    the other side sees it (story_progression.opening_review_by)."""
+    return await service.approve_opening(deal_id, user, body.strike, config)
 
 
 @router.post("/{deal_id}/advance")

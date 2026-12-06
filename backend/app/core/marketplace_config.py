@@ -231,6 +231,9 @@ class HardGate(StrictModel):
     op: Literal["equals", "in", "gte", "lte", "present", "covers"] = "equals"
     value: Any = None  # unused for op == "present", or when value_field is set
     value_field: str | None = None
+    #: the rule in plain words, for deal briefs ("the buyer's rule that every supplier is
+    #: certified organic"). Default: "the <name> rule".
+    label: str | None = None
 
     @model_validator(mode="after")
     def _one_source_of_the_required_value(self) -> "HardGate":
@@ -373,6 +376,30 @@ class StoryProgressionConfig(StrictModel):
         "price", "pricing", "reserve", "margin", "cost", "utilization",
         "utilisation", "budget", "floor", "discount",
     ]
+    #: this market's words for each disclosure level, shown in stories, briefs and
+    #: notifications (e.g. {"named": "identities revealed"}). A level not listed is
+    #: shown as its own name.
+    stage_labels: dict[str, str] = {}
+    #: the line recorded in the story when every principal agrees to move to a level
+    #: (e.g. {"named": "Both sides agreed to reveal who they are."}). Default:
+    #: "Both sides agreed to move on to <stage label>."
+    stage_agreed_text: dict[str, str] = {}
+    #: participant types whose opening story is held for THEIR approval when someone else
+    #: opens a deal with them: they read it and strike any line they don't want on the
+    #: record before the other side sees it. Empty = off.
+    opening_review_by: list[str] = []
+    #: per participant type, the profile field whose value names a party once identities
+    #: are revealed ("Organic grower PR-012"). A type not listed is named by its type name.
+    #: Nothing is invented: the label is that value plus a short reference.
+    party_label_fields: dict[str, str] = {}
+
+    def stage_label(self, level: str) -> str:
+        return self.stage_labels.get(level) or level.replace("_", " ")
+
+    def agreed_text(self, level: str) -> str:
+        return self.stage_agreed_text.get(level) or (
+            f"Both sides agreed to move on to {self.stage_label(level)}."
+        )
 
     @field_validator("acknowledgment_window_days")
     @classmethod
@@ -599,6 +626,25 @@ class MarketplaceConfig(StrictModel):
                         f"Matching modifier '{modifier.name}' references unknown field "
                         f"'{modifier.field}'"
                     )
+
+        sp = self.story_progression
+        for level in [*sp.stage_labels, *sp.stage_agreed_text]:
+            if level not in sp.disclosure_levels:
+                raise ValueError(
+                    f"story_progression names unknown disclosure level '{level}' "
+                    f"(levels: {', '.join(sp.disclosure_levels)})"
+                )
+        for t in sp.opening_review_by:
+            if t not in slugs:
+                raise ValueError(f"story_progression.opening_review_by: unknown participant type '{t}'")
+        for t, fld in sp.party_label_fields.items():
+            if t not in slugs:
+                raise ValueError(f"story_progression.party_label_fields: unknown participant type '{t}'")
+            label_schema = self.profile_schemas.get(t)
+            if label_schema is None or label_schema.get_field(fld) is None:
+                raise ValueError(
+                    f"story_progression.party_label_fields: '{fld}' is not a field of '{t}'"
+                )
 
         return self
 

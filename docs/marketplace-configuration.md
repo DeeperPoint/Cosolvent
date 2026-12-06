@@ -254,6 +254,7 @@ discovery:
           field: certifications           # read from the candidate
           op: covers
           value_field: required_certifications  # read from the SEARCHER's profile
+          label: "the buyer's rule that suppliers hold every certification it lists"  # for deal briefs
     per_target:                  # …optionally overridden per counterpart type
       facilitator:
         vector_weight: 1.0
@@ -299,6 +300,43 @@ closed when the searcher's field is empty, so the gate is enforced normally:
   {"field": "certifications", "op": "in", "value": ["equivalent_cert"]}
 ]}
 ```
+
+### `story_progression` — deal stories and briefs (optional)
+
+How a deal's story is told, stage by stage. Every option has a default, so the section
+can be omitted.
+
+```yaml
+story_progression:
+  disclosure_levels: [anonymous, named, deal_context]   # the stages; the first is anonymous
+  stage_labels:                    # this market's words for each stage (default: the level name)
+    named: identities revealed
+    deal_context: terms assembled
+  stage_agreed_text:               # recorded when every principal agrees to move on
+    named: Both sides agreed to reveal who they are.   # default: "Both sides agreed to move on to <label>."
+  opening_review_by: [producer]    # see below; empty = off
+  party_label_fields:              # what a party is called once identities are revealed
+    producer: primary_crops        # "Barley PR-012"; a type not listed: "Buyer BU-3F9A21"
+```
+
+- **Names by stage.** At the anonymous stage a party is "a <participant type name>". Past
+  it, each party is named by the value of its `party_label_fields` field (the first item of
+  a list) or its type name, plus a short reference from its record (`PR-012`). Nothing is
+  invented.
+- **Opening review.** When someone opens a deal with a party whose type is listed in
+  `opening_review_by`, the opening story waits for that party: they read it line by line
+  and strike anything they don't want on the record (`POST /api/deals/{id}/opening/approve`
+  with `{"strike": [line indexes]}`). Only then is the first version composed and shown to
+  the other side, who sees only that a review is pending.
+- **Synthetic stamp.** A Deal Brief for a deal with any synthetic party starts with a
+  "SYNTHETIC" notice, added when the brief is read, so no reader can get it unstamped.
+- **Route.** When an approved route (escape hatch) let the pair through a hard gate, the
+  deal records it and the brief says so: the route's rationale and authority, the rule it
+  lifted (the gate's `label`), and the route's `requires` list as to-dos.
+
+`stage_labels` and `stage_agreed_text` keys must be disclosure levels;
+`opening_review_by` and `party_label_fields` must name participant types, and each label
+field must exist in that type's profile schema.
 
 ## Cross-Validation Rules
 

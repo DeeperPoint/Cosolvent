@@ -342,6 +342,34 @@ async def pair_block_reason(
     return None
 
 
+async def pair_route(
+    config: MarketplaceConfig, profile_a: dict[str, Any], profile_b: dict[str, Any]
+) -> dict[str, Any] | None:
+    """The approved route that lets this pair through a hard rule, from either side, or
+    None (no rule applied, or the pair passes outright). Carried onto a deal so its brief
+    can say which route the deal depends on and what that route still requires."""
+    hatches = None
+    for searcher, candidate in ((profile_a, profile_b), (profile_b, profile_a)):
+        profile = config.discovery.matching.profile_for(candidate.get("participant_type", ""))
+        if profile is None or not profile.hard_gates:
+            continue
+        if hatches is None:
+            hatches = await active_escape_hatches()
+        labels = {g.name: g.label for g in profile.hard_gates}
+        for g in _evaluate_gates(candidate.get("fields", {}) or {}, profile.hard_gates, hatches,
+                                 searcher.get("fields", {}) or {}):
+            if g.get("unlocked") and g.get("unlocked_by"):
+                route = dict(g["unlocked_by"])
+                route.pop("condition", None)
+                route["gate"] = g["name"]
+                route["rule"] = labels.get(g["name"]) or f"the {g['name'].replace('_', ' ')} rule"
+                # A flag, not the engine's reason: the reason can carry one side's private
+                # value (or a searcher's own requirement), and both parties see the deal.
+                route["would_have_blocked"] = bool(g.get("blocked_reason"))
+                return route
+    return None
+
+
 def _resolve_target_type(
     config: MarketplaceConfig,
     source_type_slug: str,
@@ -698,5 +726,7 @@ def _first_unlocking_hatch(
                 "condition": hatch.get("condition", {}),
                 "granting_authority": hatch.get("granting_authority"),
                 "edition": hatch.get("edition"),
+                # What the route still requires of the two sides before the work starts.
+                "requires": list((hatch.get("metadata") or {}).get("requires") or []),
             }
     return None

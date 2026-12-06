@@ -70,7 +70,7 @@ async def create_escape_hatch_route(
         condition=body.condition.model_dump(),
         rationale=body.rationale,
         vertical=body.vertical,
-        metadata={"source_gap_id": body.source_gap_id} if body.source_gap_id else {},
+        metadata={k: v for k, v in (("source_gap_id", body.source_gap_id), ("requires", body.requires)) if v},
         granting_authority=body.granting_authority,
         edition=body.edition,
         evidence_status=body.evidence_status,
