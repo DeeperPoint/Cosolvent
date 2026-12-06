@@ -25,6 +25,7 @@ All endpoints return JSON. Authentication is via a `session_token` HTTP-only coo
 | POST | `/auth/logout` | Required | Invalidate session, clear cookie |
 | GET | `/auth/verify` | Required | Return current user info |
 | POST | `/auth/bootstrap` | None | Create first admin. Body: `{email, password}`. Fails if admin exists. |
+| POST | `/auth/claim` | None | Claim an account staff built with you (assisted profile): set your password with the one-time code and log in. Body: `{email, code, password}`. Throttled like login; refused in a demo |
 
 **Responses:** signup/login/bootstrap return `{user_id, email, participant_type, role, has_onboarded, access_token}` and set the `session_token` cookie. `access_token` is the same credential as the cookie and is **null unless the request carried `X-Auth-Mode: bearer`** (GAP-1) — same-origin browser clients rely on the cookie and never receive it.
 
@@ -157,12 +158,16 @@ All admin endpoints require the `admin` role.
 |--------|------|-------------|
 | GET | `/admin/dashboard` | Aggregate stats (users, profiles, conversations, messages, pending apps) |
 | GET | `/admin/config` | Current marketplace config summary |
+| GET | `/admin/ai-profiles/pending` | Generated AI profile summaries awaiting approval, across every participant type |
+| POST | `/admin/assisted-profiles` | Build a profile with a participant present. Body: `{participant_type, fields, consent, email?}`; `consent` must be true. Production: creates the account and returns a one-time `claim_code` (valid 14 days, single use). Demo: saves a synthetic practice profile, no account |
+| POST | `/admin/demo/reset` | Clear deals, conversations, messages, notifications and ratings after a showing (users and profiles are kept). Demo deployments only; `403` when `DEMO_MODE=off` |
 
 ### User Management
 
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/admin/users` | List users. Query: `skip`, `limit` |
+| GET | `/admin/users-search` | Filtered, paginated users, each with a profile summary (`id, status, participant_type, is_synthetic, assisted`). Query: `q` (part of the email), `role`, `participant_type`, `status` (`active`/`deactivated`), `synthetic`, `skip`, `limit`. Returns `{users, total, skip, limit}` |
 | GET | `/admin/users/{user_id}` | Get user details |
 | PUT | `/admin/users/{user_id}/role` | Change role. Body: `{role: "user"|"admin"}` |
 | POST | `/admin/users/{user_id}/deactivate` | Deactivate account |

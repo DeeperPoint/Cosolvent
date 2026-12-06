@@ -11,6 +11,7 @@ from app.modules.admin import service
 from app.modules.admin.schemas import (
     ApplicationDecisionResponse,
     ApprovalAction,
+    AssistedProfileCreate,
     FAQCreate,
     FAQUpdate,
     ProfileStatusUpdate,
@@ -140,6 +141,59 @@ async def deactivate_escape_hatch_route(hatch_id: str, user: dict = Depends(requ
 
 # ── Dashboard & Config ───────────────────────────────────────────────────
 
+@router.get("/ai-profiles/pending")
+async def pending_ai_profiles(
+    user: dict = Depends(require_admin),
+    config: MarketplaceConfig = Depends(get_config),
+):
+    """Generated AI profile summaries awaiting approval, across every participant type."""
+    from app.modules.profiles import service as profiles_service
+
+    return {"profiles": await profiles_service.list_pending_ai_profiles(config)}
+
+
+@router.post("/assisted-profiles")
+async def create_assisted_profile(
+    body: AssistedProfileCreate,
+    user: dict = Depends(require_admin),
+    config: MarketplaceConfig = Depends(get_config),
+):
+    """Staff build a participant's profile with them (``admin/assisted.py``). Production returns
+    a one-time claim code for the participant; a demo saves a synthetic practice profile."""
+    from app.modules.admin.assisted import create_assisted_profile as create
+
+    return await create(config, user, body.participant_type, body.fields, body.consent, body.email)
+
+
+# Activity a showing leaves behind. Profiles are kept: the population is managed separately.
+DEMO_ACTIVITY_TABLES = (
+    "version_responses", "story_versions", "consent_records", "deal_ratings", "deals",
+    "messages", "conversation_participants", "conversations", "notifications",
+)
+
+
+@router.post("/demo/reset")
+async def reset_demo_activity(user: dict = Depends(require_admin)):
+    """Clear deals, conversations, messages, notifications and ratings after a showing, so the
+    next audience starts clean. Refused outside a demo deployment: in production these are
+    real people's records."""
+    from sqlalchemy import text
+
+    from app.core.database import session_scope
+    from app.core.demo_policy import is_demo
+    from app.core.exceptions import ForbiddenError
+
+    if not is_demo():
+        raise ForbiddenError("Reset is only available in a demo deployment; these are real records here.")
+    cleared: dict[str, int] = {}
+    async with session_scope() as session:
+        for table in DEMO_ACTIVITY_TABLES:
+            result = await session.execute(text(f"DELETE FROM {table}"))  # names are the constants above
+            cleared[table] = getattr(result, "rowcount", 0) or 0
+        await session.commit()
+    return {"cleared": cleared}
+
+
 @router.get("/dashboard")
 async def dashboard(
     user: dict = Depends(require_admin),
@@ -205,6 +259,24 @@ async def list_users(
     user: dict = Depends(require_admin),
 ):
     return await service.list_users(skip, limit)
+
+
+@router.get("/users-search")
+async def search_users(
+    q: str = Query(""),
+    role: str | None = Query(None, pattern="^(user|admin)$"),
+    participant_type: str | None = Query(None),
+    status: str | None = Query(None, pattern="^(active|deactivated)$"),
+    synthetic: bool | None = Query(None),
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    user: dict = Depends(require_admin),
+):
+    """Filtered user list with each user's profile summary, for the admin users screen."""
+    return await service.search_users(
+        q=q, role=role, participant_type=participant_type, status=status,
+        synthetic=synthetic, skip=skip, limit=limit,
+    )
 
 
 @router.get("/users/{user_id}")

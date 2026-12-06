@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class ApprovalAction(BaseModel):
@@ -40,3 +40,14 @@ class FAQUpdate(BaseModel):
     category: str | None = None
     sort_order: int | None = None
     is_active: bool | None = None
+
+
+class AssistedProfileCreate(BaseModel):
+    """Staff building a profile with the participant present."""
+
+    participant_type: str
+    fields: dict[str, Any] = Field(default_factory=dict)
+    #: staff confirm the participant agreed to what is shared, and with whom
+    consent: bool = False
+    #: production only: the account the participant will claim; ignored in a demo
+    email: str | None = None

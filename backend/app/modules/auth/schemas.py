@@ -17,6 +17,14 @@ class LoginRequest(BaseModel):
     password: str
 
 
+class ClaimRequest(BaseModel):
+    """Set your own password with the one-time code staff gave you (assisted profiles)."""
+
+    email: EmailStr
+    code: str
+    password: str
+
+
 class BootstrapRequest(BaseModel):
     email: EmailStr
     password: str

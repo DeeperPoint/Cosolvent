@@ -51,6 +51,11 @@ only `mode=demo` populations load. Admins keep their login and uploads in both.
 `GET /api/mode` reports this (`synthetic_only`, `real_accounts`, …) for the frontend's
 banner. `docker-compose.yml` defaults to `off`; set `DEMO_MODE` explicitly for a demo.
 
+**After a showing**, `POST /api/admin/demo/reset` clears the activity the audience left
+behind (deals and their story chain, conversations, messages, notifications, ratings) so
+the next audience starts clean. Users and profiles stay; reload the population to change
+those. It is refused when `DEMO_MODE=off`.
+
 See `environment-variables.md` for the complete list.
 
 ## Running two markets from one checkout

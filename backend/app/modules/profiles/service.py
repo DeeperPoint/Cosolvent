@@ -934,6 +934,23 @@ async def ai_reject_profile(profile_id: str) -> dict:
 
 # ── Response helpers ──────────────────────────────────────────────────────
 
+async def list_pending_ai_profiles(config: MarketplaceConfig) -> list[dict]:
+    """Profiles with a generated AI summary awaiting moderation, across every type."""
+    out: list[dict] = []
+    for pt in config.participant_types:
+        for p in await repo.list_profiles(pt.slug, status="active", limit=1000):
+            if p.get("ai_profile_status") == "generated" and p.get("ai_profile_draft"):
+                out.append({
+                    "profile_id": str(p["_id"]),
+                    "participant_type": pt.slug,
+                    "ai_profile_draft": p["ai_profile_draft"],
+                    "ai_profile": p.get("ai_profile"),
+                    "is_synthetic": bool(p.get("is_synthetic")),
+                    "updated_at": str(p.get("ai_profile_updated_at") or ""),
+                })
+    return out
+
+
 def _draft_response(draft: dict) -> dict:
     return {
         "id": str(draft["_id"]),
