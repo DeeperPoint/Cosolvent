@@ -118,3 +118,65 @@ def test_normalize_record_preserves_readable_source_id():
     })
     assert row["reference_metadata"]["source_doc_id"] == "27_2025"
     assert row["reference_metadata"]["topic"] == "payment_terms"
+
+
+# ── variant citation tags (models don't always copy the key exactly) ──────────
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("Due on documents [27_2025, p.7].", "Due on documents [27_2025]."),
+        ("Both say so [27_2025; 48_2024].", "Both say so [27_2025][48_2024]."),
+        ("Both say so [27_2025, 48_2024].", "Both say so [27_2025][48_2024]."),
+        ("See [27_2025.md].", "See [27_2025]."),
+        ("See [pages/contracts/27_2025.md].", "See [27_2025]."),
+        ("See ['27_2025'].", "See [27_2025]."),
+        ("See [27_2025] [27_2025].", "See [27_2025]."),
+        ("A list [1] and [see note] stay as written [27_2025].", "A list [1] and [see note] stay as written [27_2025]."),
+    ],
+)
+def test_normalize_citations_rewrites_variants_to_plain_keys(raw, expected):
+    assert service._normalize_citations(raw, ["27_2025", "48_2024"]) == expected
+
+
+def test_normalize_citations_restores_the_key_case():
+    assert service._normalize_citations("Per [ABC_Key].", ["abc_key"]) == "Per [abc_key]."
+
+
+def test_extract_citations_accepts_variant_tags():
+    hits = [_hit(row_id="a", key="a"), _hit(row_id="b", key="b")]
+    cites = service._extract_citations("Per [A.md, p.3] and [b; c].", hits, ["a", "b"])
+    assert sorted(c.key for c in cites) == ["a", "b"]
+
+
+@pytest.mark.asyncio
+async def test_ask_keeps_an_answer_whose_citation_has_a_page_number():
+    """Before, "[27_2025, p.7]" didn't match any key, so a grounded answer was thrown away
+    as uncited and logged as a gap."""
+    p_emb, p_search, p_gen, p_gap = _patch([_hit()], "Payment is due against documents [27_2025, p.7].")
+    with p_emb, p_search, p_gen, p_gap as gap:
+        resp = await service.ask(query="when is payment due?", vertical="grain")
+
+    assert resp.answered is True
+    assert resp.answer == "Payment is due against documents [27_2025]."
+    assert [c.key for c in resp.citations] == ["27_2025"]
+    gap.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_ask_not_covered_after_an_explanation_is_still_a_decline():
+    p_emb, p_search, p_gen, p_gap = _patch([_hit()], "The excerpts are about payment, not tariffs.\nNOT_COVERED")
+    with p_emb, p_search, p_gen, p_gap as gap:
+        resp = await service.ask(query="tariff on widgets?", vertical="grain")
+
+    assert resp.answered is False
+    assert gap.call_args.args[3] == "model_not_covered"
+
+
+def test_grounding_prompt_allows_partial_answers_and_names_no_vertical():
+    prompt = service._GROUNDING_SYSTEM
+    assert "even partly" in prompt
+    assert "only when no excerpt is relevant" in prompt
+    assert "one key per bracket" in prompt
+    for word in ("CV", "resume", "job", "ticket", "certificate"):
+        assert word not in prompt
