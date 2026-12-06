@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from app.core.exceptions import ConflictError, ForbiddenError, NotFoundError
-from app.core.marketplace_config import MarketplaceConfig
+from app.core.marketplace_config import MarketplaceConfig, get_marketplace_config
 from app.engine.permission_engine import can_initiate_conversation, check_permission, has_completed_required_onboarding
 from app.modules.communication import repository as repo
 
@@ -47,6 +47,27 @@ async def create_conversation(
     rule_key = f"{initiator_type}->{receiver_type}"
     status = "pending" if requires_approval else "active"
 
+    # One conversation per pair. An open, pending or declined one is returned as it is
+    # (nothing new is created or sent, so a declined request can't be repeated); a closed
+    # one is reopened as a fresh request carrying the new message.
+    existing = await repo.find_latest_conversation_between(initiator_id, receiver_id)
+    if existing and existing.get("status") != "closed":
+        return await _with_people(_serialize(existing), config, initiator_id)
+    if existing:
+        conv = await repo.update_conversation(
+            str(existing["_id"]), {"status": status, "initiator_id": initiator_id, "rule_key": rule_key}
+        ) or existing
+        if initial_message:
+            await repo.create_message(conversation_id=str(conv["_id"]), sender_id=initiator_id,
+                                      content=initial_message)
+        from app.modules.notifications.service import create_notification
+        await create_notification(
+            user_id=receiver_id,
+            notification_type="chat_request",
+            data={"conversation_id": str(conv["_id"]), "initiator_id": initiator_id},
+        )
+        return await _with_people(_serialize(conv), config, initiator_id)
+
     participants = [
         {"user_id": initiator_id, "participant_type": initiator_type},
         {"user_id": receiver_id, "participant_type": receiver_type},
@@ -59,7 +80,9 @@ async def create_conversation(
         status=status,
     )
 
-    if initial_message and status == "active":
+    # Kept for a pending request too: it is the introduction the receiver reads before
+    # deciding whether to accept (any participant can read a pending conversation).
+    if initial_message and status in ("active", "pending"):
         await repo.create_message(
             conversation_id=str(conv["_id"]),
             sender_id=initiator_id,
@@ -73,7 +96,7 @@ async def create_conversation(
         data={"conversation_id": str(conv["_id"]), "initiator_id": initiator_id},
     )
 
-    return _serialize(conv)
+    return await _with_people(_serialize(conv), config, initiator_id)
 
 
 async def accept_conversation(conv_id: str, user: dict) -> dict[str, Any]:
@@ -129,12 +152,43 @@ async def close_conversation(conv_id: str, user: dict) -> dict[str, Any]:
 async def get_conversation(conv_id: str, user: dict) -> dict[str, Any]:
     conv = await _get_conversation_or_404(conv_id)
     _assert_participant(conv, user["_id"])
-    return _serialize(conv)
+    return await _with_people(_serialize(conv), get_marketplace_config(), str(user["_id"]))
 
 
 async def list_conversations(user: dict) -> list[dict]:
     convs = await repo.list_conversations_for_user(user["_id"])
-    return [_serialize(c) for c in convs]
+    config = get_marketplace_config()
+    return [await _with_people(_serialize(c), config, str(user["_id"])) for c in convs]
+
+
+async def _with_people(conv: dict[str, Any], config: MarketplaceConfig, viewer_id: str = "") -> dict[str, Any]:
+    """Attach to each participant what any logged-in user may already see of them: their
+    type's name, a short reference, the synthetic mark, and the summary fields
+    (``communication.summary_fields``) that pass the discovery visibility filter. Nothing
+    private, so it is safe whichever participant is viewing."""
+    from app.engine.visibility_engine import filter_fields_for_discovery
+    from app.modules.profiles.labels import short_ref, type_name
+    from app.modules.profiles.repository import get_profile_by_user
+
+    people = []
+    for part in conv.get("participants", []):
+        part = dict(part)
+        ptype = part.get("participant_type") or ""
+        part["type_label"] = type_name(config, ptype)
+        profile = await get_profile_by_user(part["user_id"])
+        schema = config.profile_schemas.get(ptype)
+        if profile and schema:
+            part["profile_id"] = str(profile.get("_id") or profile.get("id"))
+            part["ref"] = short_ref({**profile, "participant_type": ptype})
+            part["is_synthetic"] = bool(profile.get("is_synthetic"))
+            visible = filter_fields_for_discovery(
+                config, schema, profile.get("fields", {}) or {}, "authenticated"
+            )
+            wanted = config.communication.summary_fields.get(ptype, [])
+            part["public_fields"] = {k: visible[k] for k in wanted if k in visible}
+        people.append(part)
+    conv["participants"] = people
+    return conv
 
 
 async def send_message(
@@ -205,6 +259,12 @@ async def list_messages(conv_id: str, user: dict, skip: int = 0, limit: int = 50
 
 
 async def share_assets(conv_id: str, user: dict, asset_ids: list[str]) -> dict[str, Any]:
+    """Share the sender's own files into this conversation, one file message each.
+
+    Every id must be a file the sender uploaded; otherwise one could post someone else's
+    file as their own. All ids are checked before anything is posted."""
+    from app.modules.files import repository as files_repo
+
     sender_id = user["_id"]
     conv = await _get_conversation_or_404(conv_id)
     _assert_participant(conv, sender_id)
@@ -212,13 +272,20 @@ async def share_assets(conv_id: str, user: dict, asset_ids: list[str]) -> dict[s
         raise ForbiddenError("Conversation is not active")
 
     for asset_id in asset_ids:
-        await repo.create_message(
+        doc = await files_repo.get_file(asset_id)
+        if not doc or str(doc.get("user_id")) != str(sender_id):
+            raise ForbiddenError("You can only share your own files")
+
+    messages = []
+    for asset_id in asset_ids:
+        msg = await repo.create_message(
             conversation_id=conv_id,
             sender_id=sender_id,
             content=asset_id,
             content_type="file",
         )
-    return {"detail": f"Shared {len(asset_ids)} assets"}
+        messages.append(_serialize(msg))
+    return {"detail": f"Shared {len(messages)} file(s)", "messages": messages}
 
 
 async def _get_conversation_or_404(conv_id: str) -> dict:

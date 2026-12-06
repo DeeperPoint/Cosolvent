@@ -154,7 +154,43 @@ async def submit_application_without_account(
         await repo.delete_application(app_id)
         raise
 
+    await _notify_admins_of_application(app, participant_type, validated, config)
     return {"status": "pending_review", "application_id": app_id}
+
+
+async def _notify_admins_of_application(
+    app: dict, participant_type: str, fields: dict, config: MarketplaceConfig
+) -> None:
+    """Tell every admin a new application is waiting for review.
+
+    The summary is built from the type's ``communication.summary_fields`` (non-private
+    fields by construction), so it reads right for any marketplace. Best-effort: a
+    failure here never blocks the submission itself."""
+    try:
+        from app.modules.notifications.service import create_notification
+        from app.modules.profiles.labels import type_name
+
+        wanted = config.communication.summary_fields.get(participant_type, [])
+        parts = [type_name(config, participant_type)]
+        for key in wanted:
+            value = (fields or {}).get(key)
+            if _empty(value):
+                continue
+            parts.append(", ".join(map(str, value)) if isinstance(value, list) else str(value))
+        summary = " · ".join(p for p in parts if p)
+        admins = await get_collection("users").find({"role": "admin"}).to_list(length=100)
+        for admin in admins:
+            await create_notification(
+                user_id=str(admin["_id"]),
+                notification_type="application_submitted",
+                data={
+                    "application_id": str(app["_id"]),
+                    "participant_type": participant_type,
+                    "summary": summary,
+                },
+            )
+    except Exception:
+        logger.exception("Could not notify admins of application %s", app.get("_id"))
 
 
 async def get_draft(user: dict) -> dict:
@@ -233,6 +269,7 @@ async def submit_draft(user: dict, config: MarketplaceConfig) -> dict:
             user_id=user_id,
             draft_id=draft_id,
         )
+        await _notify_admins_of_application(app, str(pt), draft["fields"], config)
         return {"status": "pending_review", "application_id": str(app["_id"])}
     else:
         # Auto-approve: create profile directly

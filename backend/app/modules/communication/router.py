@@ -56,7 +56,9 @@ async def reject_conversation(conv_id: str = Path(...), user: dict = Depends(get
 
 @router.post("/conversations/{conv_id}/close")
 async def close_conversation(conv_id: str = Path(...), user: dict = Depends(get_current_user)):
-    return await service.close_conversation(conv_id, user)
+    conv = await service.close_conversation(conv_id, user)
+    await manager.broadcast(conv_id, {"type": "conversation_closed", "conversation": conv})
+    return conv
 
 
 @router.get("/conversations/{conv_id}/messages")
@@ -110,7 +112,10 @@ async def share_assets(
     conv_id: str = Path(...),
     user: dict = Depends(get_current_user),
 ):
-    return await service.share_assets(conv_id, user, body.asset_ids)
+    result = await service.share_assets(conv_id, user, body.asset_ids)
+    for msg in result["messages"]:
+        await manager.broadcast(conv_id, {"type": "new_message", "message": msg})
+    return result
 
 
 @router.websocket("/ws/{conversation_id}")

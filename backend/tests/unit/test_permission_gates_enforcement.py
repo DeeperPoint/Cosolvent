@@ -50,6 +50,7 @@ async def test_create_conversation_still_works_when_flags_allow(mock_comm_repo):
     with patch("app.modules.auth.repository.find_user_by_id",
                new=AsyncMock(return_value={"_id": "u2", "participant_type": "producer", "has_onboarded": True})), \
          patch("app.modules.notifications.service.create_notification", new=AsyncMock()):
+        mock_comm_repo.find_latest_conversation_between = AsyncMock(return_value=None)
         mock_comm_repo.create_conversation = AsyncMock(return_value={"_id": "conv-1"})
         result = await comm_service.create_conversation(
             {"_id": "u1", "participant_type": "buyer", "has_onboarded": True}, "u2", None, cfg,

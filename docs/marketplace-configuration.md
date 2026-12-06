@@ -199,6 +199,13 @@ One config per participant type slug.
 | Field | Type | Description |
 |-------|------|-------------|
 | `conversation_rules` | list | Who can message whom |
+| `summary_fields` | map type → list[string] | Optional. Per participant type, the profile fields shown next to each person in the inbox and chat header, so two people of the same type can be told apart. Each must be a field of that type and not `private` (checked at load); values still pass the discovery visibility filter. Also used for the one-line summary in the admin "application submitted" alert |
+
+```yaml
+communication:
+  summary_fields:
+    producer: [primary_crops, country]
+```
 
 Each rule:
 

@@ -62,14 +62,16 @@ async def list_conversations_for_user(user_id: str) -> list[dict]:
     return await cursor.to_list(length=100)
 
 
-async def find_existing_conversation(user_id_a: str, user_id_b: str) -> dict | None:
-    return await get_collection("conversations").find_one({
+async def find_latest_conversation_between(user_id_a: str, user_id_b: str) -> dict | None:
+    """The pair's most recent conversation in any status (closed included)."""
+    cursor = get_collection("conversations").find({
         "$and": [
             {"participants.user_id": user_id_a},
             {"participants.user_id": user_id_b},
         ],
-        "status": {"$ne": "closed"},
-    })
+    }).sort("updated_at", -1)
+    rows = await cursor.to_list(length=1)
+    return rows[0] if rows else None
 
 
 # ── Messages ──────────────────────────────────────────────────────────────

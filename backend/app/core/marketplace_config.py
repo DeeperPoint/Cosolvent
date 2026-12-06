@@ -143,6 +143,10 @@ class ConversationRule(StrictModel):
 
 class CommunicationConfig(StrictModel):
     conversation_rules: list[ConversationRule]
+    #: per participant type, the profile fields shown next to each person in the inbox and
+    #: chat header, so two people of the same type can be told apart ("Barley · Canada").
+    #: Each must be a non-private field; it is still filtered by discovery visibility.
+    summary_fields: dict[str, list[str]] = {}
 
 
 # ── Discovery / AI settings ──────────────────────────────────────────────
@@ -625,6 +629,20 @@ class MarketplaceConfig(StrictModel):
                     raise ValueError(
                         f"Matching modifier '{modifier.name}' references unknown field "
                         f"'{modifier.field}'"
+                    )
+
+        for t, flds in self.communication.summary_fields.items():
+            if t not in slugs:
+                raise ValueError(f"communication.summary_fields: unknown participant type '{t}'")
+            summary_schema = self.profile_schemas.get(t)
+            for fld in flds:
+                fd = summary_schema.get_field(fld) if summary_schema else None
+                if fd is None:
+                    raise ValueError(f"communication.summary_fields: '{fld}' is not a field of '{t}'")
+                if fd.visibility == "private":
+                    raise ValueError(
+                        f"communication.summary_fields: '{fld}' is private, so it can't be shown "
+                        "to the other person"
                     )
 
         sp = self.story_progression
