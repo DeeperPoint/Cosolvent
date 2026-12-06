@@ -62,6 +62,7 @@ def _slot_point(
     score: float,
     self_vis: dict[str, Any],
     cand_vis: dict[str, Any],
+    reason: str | None = None,
 ) -> str:
     pct = round(score * 100)
     name = _humanize(slot.name)
@@ -71,6 +72,12 @@ def _slot_point(
         return f"{name}: {pct}% of the questions you both answered got the same answer."
     visible = [f for f in slot.fields if f in self_vis and f in cand_vis]
     if not visible:
+        return f"{name}: {pct}%."
+    if slot.comparator == "reachability":
+        # The reason names the slot's fields and the configured way's label, never a value;
+        # it is shown only when the slot's fields are visible to this viewer on both sides.
+        if reason and len(visible) == len(slot.fields):
+            return f"{name}: {reason} ({pct}%)."
         return f"{name}: {pct}%."
     if slot.comparator in ("window_coverage", "window_overlap"):
         label = _label(config, types, visible[0])
@@ -180,7 +187,8 @@ def build_match_story(
     for slot in slots:
         if slot.name in slot_scores:
             points.append(
-                _slot_point(config, types, slot, slot_scores[slot.name]["score"], self_vis, cand_vis)
+                _slot_point(config, types, slot, slot_scores[slot.name]["score"], self_vis, cand_vis,
+                            slot_scores[slot.name].get("reason"))
             )
     if "vector" in bd:
         points.append(f"Overall profile similarity: {round(bd['vector'] * 100)}%.")

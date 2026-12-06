@@ -199,16 +199,41 @@ origin other than `http://localhost:3000`, change `CORS_ORIGINS` in `docker-comp
 | `make up` / `make down` / `make reset` | Start / stop / wipe the stack |
 | `make wait-api` | Block until the API is healthy |
 | `make bootstrap-admin ADMIN_PASSWORD=...` | Create the first admin user (`ADMIN_EMAIL` defaults to `admin@example.com`) |
+| `python -m cli bootstrap-demo ...` | Stand up a demo: admin, references, population, routes, showcase (see below) |
 | `make logs-api` | Tail API logs |
 | `make unit` | Run backend unit tests |
 
 To load a synthetic population (watermark-checked), see `docs/population-ingest.md` and
 `docs/operations-runbook.md`.
 
-> **Known issue:** `python -m cli provision-twin` (described in the runbook) goes on to open
-> the interactive setup wizard when it finishes, including with `--dry-run`, so its exit
-> status does not reflect the provisioning result. Close the wizard without confirming;
-> confirming would write a new `marketplace.yaml` in the current directory.
+### Stand up a demo in one command
+
+A demo needs an admin, its reference library, a synthetic population, its routes and the
+precomputed showcase, in that order. `bootstrap-demo` runs all of it; everything specific
+to the market comes in as files:
+
+```bash
+cd backend
+export DEMO_MODE=showcase                       # bootstrap-demo refuses DEMO_MODE=off
+export BOOTSTRAP_ADMIN_PASSWORD='...'           # never on the command line
+.venv/bin/python -m cli bootstrap-demo \
+  --config ../marketplace.yaml \
+  --admin-email demo-admin@example.com \
+  --references knowledge/export.jsonl \
+  --population population-signed.json \
+  --routes routes/
+```
+
+- `--routes` takes one JSON file or a directory of them, each the same body as
+  `POST /api/admin/escape-hatches` (`gate_name`, `condition`, `rationale`,
+  `granting_authority`, `edition`, `evidence_status`, `requires`). A route already active
+  for the same rule with the same rationale isn't added twice, and an existing admin is
+  left alone, so re-running is safe.
+- Add `--dry-run` to see the plan first, `--json` for machine-readable results.
+- It is `provision-twin` in demo mode; `provision-twin` takes the same `--admin-email` and
+  `--routes` flags for any deployment.
+- A population's `--mode` must match the deployment: a demo loads only watermarked
+  synthetic records, production only real ones (`load-population` checks the same).
 
 ---
 

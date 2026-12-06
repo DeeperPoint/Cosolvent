@@ -57,7 +57,7 @@ Conversations, messages, and real-time WebSocket messaging.
 - Message edit and delete with WebSocket broadcast
 - One conversation per pair: starting a conversation with someone you already have an open, pending or declined one with returns that one unchanged (a declined request can't be re-sent); a closed one is reopened as a fresh request carrying the new message
 - The initial message is kept on a pending request too, as the introduction the receiver reads before accepting
-- Conversations list and detail carry, per participant, `type_label`, `profile_id`, `ref` (short non-identifying handle), `is_synthetic` and `public_fields` (from `communication.summary_fields`)
+- Conversations list and detail carry, per participant, `type_label`, `profile_id`, `ref` (short non-identifying handle), `is_synthetic`, `public_fields` (from `communication.summary_fields`) and, when the type has a media avatar, `avatar_file_id` (null unless this viewer may open it)
 - Private asset sharing within conversations: every shared id must be a file the sender uploaded, all checked before anything is posted; each file message is broadcast
 - Closing a conversation broadcasts `{"type": "conversation_closed"}`
 - When an application is submitted for manual review, every admin gets an `application_submitted` notification (best-effort; never blocks the submission)

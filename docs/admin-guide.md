@@ -93,7 +93,9 @@ curl -X POST http://localhost:18000/api/admin/assisted-profiles \
 - In production the response carries a one-time `claim_code`. Give it to the participant;
   they set their own password at `POST /api/auth/claim` with `{email, code, password}`.
   You never learn their password. The code lasts 14 days, works once, and is voided after
-  5 wrong tries. There is no endpoint to issue a fresh code yet.
+  5 wrong tries. If it expires, is voided or is lost, issue a fresh one (the old one stops
+  working) with `POST /api/admin/users/{user_id}/claim-code`. An account that has already
+  been claimed gets no new code.
 - In a demo no real person may be entered, so it is saved as a synthetic practice profile
   and no claim code is issued.
 

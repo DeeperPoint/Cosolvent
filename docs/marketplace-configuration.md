@@ -283,6 +283,25 @@ scoring logic lives in the frontend.
 | `window_overlap` | date-range overlap ÷ the union of both ranges. Field value: `[start, end]` or `{start, end}` |
 | `window_coverage` | date-range overlap ÷ the **shorter** range: 1 when one window sits inside the other, so the side with the wider window (always available, always buying) is never marked down for being flexible |
 | `answer_agreement` | for answers stored as `"<question>:<option>"` tags: the share of questions both sides answered where they chose the same option. A question only one side answered doesn't count; with none in common the field is skipped |
+| `reachability` | can the two sides actually meet? 1 when every slot field (e.g. `region`) is the same on both sides; otherwise the best `reach.ways` score whose condition holds, else 0 (or 0 when a slot field is missing). Then every `reach.factors` entry whose condition holds multiplies the score. It asks "does anything prevent this", so a side willing to travel is never marked down because the other side didn't need it. The match shows how it scored in words (`score_breakdown.slots.<name>.reason`) |
+
+**Reachability rules.** `ways` and `factors` use the route condition format (below): `field`,
+`op`, `value`, `side: searcher`, `value_field`, or `all: [...]`. Every field they name must
+exist in a profile schema.
+
+```yaml
+slots:
+  - name: reach
+    comparator: reachability
+    fields: [region]
+    weight: 0.2
+    reach:
+      ways:
+        - {score: 0.8, label: "the producer delivers", when: {field: delivers, op: equals, value: "yes"}}
+        - {score: 1.0, label: "the buyer collects", when: {side: searcher, field: collects, op: equals, value: "yes"}}
+      factors:
+        - {factor: 0.5, label: "cold chain needed", when: {side: searcher, field: needs_cold_chain, op: equals, value: "yes"}}
+```
 
 **Hard gate ops:** `equals`, `in`, `gte`, `lte` compare the candidate's value with the
 required one; `present` needs the field filled in; `covers` needs the candidate's list
@@ -307,6 +326,91 @@ closed when the searcher's field is empty, so the gate is enforced normally:
   {"field": "certifications", "op": "in", "value": ["equivalent_cert"]}
 ]}
 ```
+
+#### `discovery.plain_query` — plain-words search (optional)
+
+Reads a search like "barley growers in Canada, 500+ tonnes" into exact conditions on
+fields the searcher may see, then ranks what passes by meaning and by the words left over.
+The response adds `understood` (how it read the words) and `leftover`.
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `enabled` | bool | `false` | Turn it on |
+| `fields` | list[string] | every visible select field | Limit which `select`/`multi_select` fields are read from their options |
+| `synonyms` | map field → {phrase: value or [values]} | `{}` | Other words for option values: plurals, local names, abbreviations. Values must be options of that field; the field can't be `private` |
+| `numbers` | list of `{field, units, label?}` | `[]` | Read "5+ years", "at least 500 tonnes", "under 10 t" into a minimum or maximum on a `number` field |
+| `stopwords` | list[string] | `[]` | Words to ignore on top of the built-in list |
+
+Every option of a visible select field names itself (its value, and the same with `_`
+read as a space). A short option (three characters or fewer, like a region code `ON`)
+counts only when typed exactly as stored, so "ON" is a place and "on" is just a word. A
+field the searcher can't see (private, or protected for an anonymous visitor) is never
+searched, even when a word names one of its values.
+
+```yaml
+discovery:
+  plain_query:
+    enabled: true
+    synonyms:
+      primary_crops: {barley growers: Barley, malting barley: Barley}
+    numbers:
+      - {field: annual_production, units: [tonnes, t], label: tonnes}
+```
+
+### `privacy` — hiding controls (optional)
+
+Some participants can't be seen to be looking. A `hiding` rule lets participants of type
+`who` hide by name from profiles of `from_types` (those see nothing of them: not in
+matches, browse, search, the profile page or its media) and, when `browse` is true, hide
+from browse and search entirely (matching can still propose them). An `interest` rule lets
+a `sender` tell a `receiver` profile they're interested without writing first or being
+named. Settings are stored outside profile fields, so they never reach matching or an AI
+summary. Admins are never hidden from.
+
+```yaml
+privacy:
+  hiding:
+    - {who: producer, from_types: [buyer], browse: true}
+  interest:
+    - {sender: producer, receiver: buyer}
+```
+
+### `media` — profile photos and files (optional)
+
+Per participant type, the kinds of photos and files its profiles carry. Each kind is
+stored as an upload under its `name` (send it as the upload's `category`), never as a
+profile field.
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `name` | string | — | Kind slug, unique across the market; not `onboarding`, `profile`, `general`, `evidence` or `document` |
+| `label` | string | — | Display name |
+| `kind` | `image` / `document` | `image` | Images: JPEG, PNG, WebP. Documents add PDF and Word. Checked by the file's first bytes; SVG is refused |
+| `role` | `avatar` / `gallery` / `document` | `gallery` | One avatar per type (an image, `max: 1`, replaced on re-upload); avatars and galleries must be images |
+| `max` | int | `1` | How many a profile may hold |
+| `shown` | `any` / `after_opt_in` / `after_reveal` | `any` | Who may open it besides the owner and admins: anyone who may see the profile; the two have an accepted conversation or share a deal; or they share a deal past its first (anonymous) disclosure stage |
+
+```yaml
+media:
+  producer:
+    - {name: farm_photo, kind: image, role: avatar, shown: after_reveal}
+    - {name: field_photo, kind: image, role: gallery, max: 12, shown: after_opt_in}
+```
+
+### `showcase` — curated questions and the guided walk (optional)
+
+| Field | Description |
+|-------|-------------|
+| `questions` | Per participant type, the "Ask about this" questions precomputed for the showcase. A type with none uses the generic templates |
+| `guided_walk.searcher_type`, `target_type` | The two sides of the fixed pair a guided demo walks through: among synthetic profiles, the highest-scoring pair that a confirmed route lets through a rule |
+| `guided_walk.gate` | The rule the route must lift. Default: any rule set for every searcher (not a searcher's own requirement) |
+| `guided_walk.slip` | "Time passes": `field` (a `date_range` on the target) moves by `days`, and the pair is re-scored; `slot` names the score shown before and after |
+
+### `admin` (optional)
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `allow_role_changes` | `true` | `false` refuses `PUT /api/admin/users/{id}/role`, so nobody is promoted from the console (bootstrap still creates the first admin) |
 
 ### `story_progression` — deal stories and briefs (optional)
 
@@ -363,6 +467,9 @@ The config is validated at load time. The following constraints are enforced:
 12. `ai.max_vector_candidates` must be **>= 1**
 13. `discovery.matching` weights (`vector_weight` + slot weights) must **sum to 1.0**; slot names unique
 14. `discovery.matching` slot/gate **fields must exist** in a profile schema; `per_target` keys must be valid type slugs
+15. `reach` only on a `reachability` slot; every field its conditions name must exist
+16. `discovery.plain_query`: synonym fields exist and aren't private, synonym values are options of their field; `numbers` name `number` fields
+17. `privacy`, `media` and `showcase` name valid participant types; media kind names are unique; one avatar per type, an image with `max: 1`; a walk's `slip.field` is a `date_range` of the target type
 
 ## CLI Validation
 

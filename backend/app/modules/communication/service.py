@@ -186,6 +186,11 @@ async def _with_people(conv: dict[str, Any], config: MarketplaceConfig, viewer_i
             )
             wanted = config.communication.summary_fields.get(ptype, [])
             part["public_fields"] = {k: visible[k] for k in wanted if k in visible}
+            if config.media.get(ptype):
+                from app.modules.files.media import avatar_id
+
+                # Only when this viewer may open it under the avatar kind's rule.
+                part["avatar_file_id"] = await avatar_id(config, str(part["user_id"]), ptype, viewer_id)
         people.append(part)
     conv["participants"] = people
     return conv

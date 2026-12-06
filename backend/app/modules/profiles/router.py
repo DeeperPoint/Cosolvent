@@ -13,7 +13,7 @@ from app.modules.discovery.schemas import MatchReportResponse, SuggestedMatchesR
 from app.modules.profiles import service
 from app.modules.profiles.register_helpers import ensure_role_matches_route
 from app.modules.profiles.register_request import parse_anonymous_register, parse_authenticated_register_body
-from app.modules.profiles.schemas import AIProfileActionResponse, DraftUpdateRequest
+from app.modules.profiles.schemas import AIProfileActionResponse, DraftUpdateRequest, PrivacyUpdate
 
 router = APIRouter()
 
@@ -176,6 +176,72 @@ async def answer_clarification(
     if not field:
         raise AppError("field is required", status_code=422)
     return await service.answer_clarification(user, field, body.get("value"), config)
+
+
+@router.get("/{type_slug}/me/privacy")
+async def get_my_privacy(
+    type_slug: str = Path(...),
+    user: dict = Depends(get_current_user),
+    config: MarketplaceConfig = Depends(get_config),
+):
+    """The caller's own hiding settings (``privacy.hiding``; profiles/privacy.py)."""
+    from app.modules.profiles import privacy
+    from app.modules.profiles.repository import get_profile_by_user
+
+    _validate_type(type_slug, config)
+    rule = privacy.rule_for(config, user.get("participant_type"))
+    settings = privacy.of(await get_profile_by_user(str(user["_id"])))
+    return {**await privacy.describe(config, settings),
+            "can_hide": rule is not None,
+            "can_hide_from_browse": bool(rule and rule.browse),
+            "hide_from_types": rule.from_types if rule else []}
+
+
+@router.put("/{type_slug}/me/privacy")
+async def update_my_privacy(
+    body: PrivacyUpdate,
+    type_slug: str = Path(...),
+    user: dict = Depends(get_current_user),
+    config: MarketplaceConfig = Depends(get_config),
+):
+    """Hide from browse and search, or from a named profile (``hide``), or undo it (``unhide``)."""
+    from app.modules.profiles import privacy
+
+    _validate_type(type_slug, config)
+    return await privacy.update(config, user, hidden_from_browse=body.hidden_from_browse,
+                                hide=body.hide, unhide=body.unhide)
+
+
+@router.post("/{type_slug}/{profile_id}/interest")
+async def signal_interest(
+    type_slug: str = Path(...),
+    profile_id: str = Path(...),
+    user: dict = Depends(get_current_user),
+    config: MarketplaceConfig = Depends(get_config),
+):
+    """Tell this profile's owner you're interested, without writing first or being named
+    (``privacy.interest``). Once per profile."""
+    from app.modules.profiles import privacy
+
+    _validate_type(type_slug, config)
+    return await privacy.signal_interest(config, user, profile_id)
+
+
+@router.get("/{type_slug}/{profile_id}/interest")
+async def interest_status(
+    type_slug: str = Path(...),
+    profile_id: str = Path(...),
+    user: dict = Depends(get_current_user),
+    config: MarketplaceConfig = Depends(get_config),
+):
+    """Whether the caller already signalled interest in this profile, or hid from it."""
+    from app.modules.profiles import privacy
+    from app.modules.profiles.repository import get_profile_by_user
+
+    _validate_type(type_slug, config)
+    me = await get_profile_by_user(str(user["_id"]))
+    return {"sent": privacy.interest_sent(me, profile_id),
+            "hidden": profile_id in privacy.of(me)["hidden_from"]}
 
 
 @router.get("/{type_slug}/{profile_id}")

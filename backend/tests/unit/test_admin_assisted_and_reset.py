@@ -313,3 +313,42 @@ async def test_pending_ai_profiles_lists_generated_drafts_of_every_type(cfg):
 
     assert {(p["profile_id"], p["participant_type"]) for p in out} == {("p1", "producer"), ("b1", "buyer")}
     assert next(p for p in out if p["profile_id"] == "b1")["is_synthetic"] is True
+
+
+# ── reissuing a claim code, and the role-change switch ─────────────────────
+
+async def test_a_lost_or_voided_code_can_be_reissued_and_the_old_one_stops(pending):
+    users, old_code = pending
+    uid = users.by_email("g@example.com")["_id"]
+    with patch("app.modules.admin.repository.get_user", new=AsyncMock(side_effect=lambda i: users.docs.get(i))):
+        out = await assisted.reissue_claim_code(uid)
+    new_code = out["claim_code"]
+    assert new_code != old_code
+    with pytest.raises(AppError):
+        await assisted.claim_account("g@example.com", old_code, "a-good-password")
+    await assisted.claim_account("g@example.com", new_code, "a-good-password")
+
+
+async def test_a_claimed_account_gets_no_new_code(pending, mode):
+    users, code = pending
+    await assisted.claim_account("g@example.com", code, "a-good-password")
+    uid = users.by_email("g@example.com")["_id"]
+    with patch("app.modules.admin.repository.get_user", new=AsyncMock(side_effect=lambda i: users.docs.get(i))):
+        with pytest.raises(ConflictError, match="already been claimed"):
+            await assisted.reissue_claim_code(uid)
+        mode("showcase")
+        with pytest.raises(ForbiddenError):
+            await assisted.reissue_claim_code(uid)
+
+
+async def test_role_changes_can_be_turned_off(cfg):
+    from app.modules.admin.schemas import UserRoleUpdate
+
+    cfg.admin.allow_role_changes = False
+    with patch.object(admin_service, "update_user_role", new=AsyncMock()) as change:
+        with pytest.raises(ForbiddenError, match="allow_role_changes"):
+            await admin_router.update_user_role("u1", UserRoleUpdate(role="admin"), user=STAFF, config=cfg)
+        change.assert_not_called()
+        cfg.admin.allow_role_changes = True
+        await admin_router.update_user_role("u1", UserRoleUpdate(role="admin"), user=STAFF, config=cfg)
+        change.assert_awaited_once()

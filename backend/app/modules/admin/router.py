@@ -292,8 +292,22 @@ async def update_user_role(
     user_id: str,
     body: UserRoleUpdate,
     user: dict = Depends(require_admin),
+    config: MarketplaceConfig = Depends(get_config),
 ):
+    if not config.admin.allow_role_changes:
+        from app.core.exceptions import ForbiddenError
+
+        raise ForbiddenError("Role changes are turned off for this market (admin.allow_role_changes)")
     return await service.update_user_role(user_id, body.role)
+
+
+@router.post("/users/{user_id}/claim-code")
+async def reissue_claim_code(user_id: str, user: dict = Depends(require_admin)):
+    """A fresh one-time claim code for an assisted account that hasn't been claimed yet
+    (the old code stops working). Production only."""
+    from app.modules.admin.assisted import reissue_claim_code as reissue
+
+    return await reissue(user_id)
 
 
 @router.post("/users/{user_id}/deactivate")

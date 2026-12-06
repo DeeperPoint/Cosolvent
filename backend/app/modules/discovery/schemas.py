@@ -21,6 +21,8 @@ class SearchResult(BaseModel):
 class SuggestedMatchSlot(BaseModel):
     score: float
     weight: float
+    #: how a reachability slot scored, in words ("different region; the buyer collects")
+    reason: str | None = None
 
 
 class SuggestedMatchGate(BaseModel):

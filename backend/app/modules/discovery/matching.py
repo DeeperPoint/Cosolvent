@@ -104,10 +104,17 @@ async def suggested_matches(
     results: list[dict[str, Any]] = []
     gated: list[dict[str, Any]] = []
     blocked_gates: dict[str, str] = {}  # gate_name -> reason, for the Loop-2 pull signal
+    from app.modules.profiles.privacy import hides_from
+
     for cand in candidates:
         cand_profile = cand.get("profile", {}) or {}
         cand_fields = cand_profile.get("fields", {}) or {}
         vector_score = float(cand.get("score", 0.0))
+
+        # A candidate who hid from this profile by name (privacy.hiding) is left out entirely,
+        # as if never indexed. An admin looking at someone's matches still sees everyone.
+        if not is_admin and hides_from(cand_profile, profile_id):
+            continue
 
         # GAP-18b: the symmetric blocker screen runs before anything else. A candidate
         # it excludes is dropped silently -- not added to `results` or `gated` -- so it
@@ -146,9 +153,13 @@ async def suggested_matches(
         composite = match_profile.vector_weight * vector_score
         slot_detail: dict[str, Any] = {}
         for slot in match_profile.slots:
-            s = _slot_score(slot.comparator, self_fields, cand_fields, slot.fields)
+            if slot.comparator == "reachability":
+                s, how = reach_score(slot, self_fields, cand_fields)
+                slot_detail[slot.name] = {"score": round(s, 6), "weight": slot.weight, "reason": how}
+            else:
+                s = _slot_score(slot.comparator, self_fields, cand_fields, slot.fields)
+                slot_detail[slot.name] = {"score": round(s, 6), "weight": slot.weight}
             composite += slot.weight * s
-            slot_detail[slot.name] = {"score": round(s, 6), "weight": slot.weight}
 
         # GAP-18c: modifiers add on top of the weighted budget -- never subtract, so
         # a candidate with no evidence scores exactly as if the modifier didn't exist,
@@ -569,6 +580,39 @@ def _slot_score(comparator: str, source_fields: dict[str, Any], cand_fields: dic
         if (s := _pair_score(comparator, source_fields.get(f), cand_fields.get(f))) is not None
     ]
     return sum(scores) / len(scores) if scores else 0.0
+
+
+def reach_score(slot: Any, self_fields: dict[str, Any], cand_fields: dict[str, Any]) -> tuple[float, str]:
+    """Can the two sides actually meet? (score, how, in words). See the ``reachability``
+    comparator in marketplace_config.MatchSlot.
+
+    Asks "does anything prevent this", not "did both sides give the same answers": a side
+    willing to travel is never marked down because the other side didn't need it to.
+      1.0  every slot field is the same on both sides ("same region")
+      else the best ``reach.ways`` score whose condition holds, with its label
+      0.0  no way across, or a slot field missing on either side
+    then multiplied by every ``reach.factors`` entry whose condition holds."""
+    labels = ", ".join(f.replace("_", " ") for f in slot.fields)
+    values = [(self_fields.get(f), cand_fields.get(f)) for f in slot.fields]
+    if any(a in (None, "", []) or b in (None, "", []) for a, b in values):
+        return 0.0, f"{labels} missing"
+    rules = slot.reach
+    if all(str(a) == str(b) for a, b in values):
+        score, how = 1.0, f"same {labels}"
+    else:
+        best = None
+        for way in (rules.ways if rules else []):
+            if _condition_passes(cand_fields, way.when, self_fields) and (best is None or way.score > best.score):
+                best = way
+        if best is None:
+            return 0.0, f"different {labels}, and no way across"
+        score, how = best.score, f"different {labels}; {best.label}" if best.label else f"different {labels}"
+    for factor in (rules.factors if rules else []):
+        if _condition_passes(cand_fields, factor.when, self_fields):
+            score *= factor.factor
+            if factor.label:
+                how += f"; {factor.label}"
+    return score, how
 
 
 def _apply_op(val: Any, field: str, op: str, value: Any) -> tuple[bool, str]:

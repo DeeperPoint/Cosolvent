@@ -89,8 +89,14 @@ cd backend && alembic upgrade head
 
 ## Provisioning
 
-`provision-twin` runs six stages — preflight, configure, knowledge, contract,
-population, precompute:
+`provision-twin` runs eight stages — preflight, configure, admin, knowledge, contract,
+population, routes, precompute. `admin` (`--admin-email`, password from
+`$BOOTSTRAP_ADMIN_PASSWORD`) and `routes` (`--routes`, a route JSON file or a directory of
+them) are skipped when not given. Routes load after the population and before the
+showcase, so the cached matches already reflect them. `bootstrap-demo` is the same pipeline
+in demo mode (see HOW-TO-USE.md). A population's `--mode` must match the deployment
+(`DEMO_MODE` other than `off` loads only `demo` populations), or preflight stops the run.
+
 
 ```bash
 python -m cli provision-twin --config ../marketplace.yaml \

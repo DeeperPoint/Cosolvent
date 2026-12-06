@@ -48,6 +48,24 @@ async def persona_ledger(
     return {"ledger": await service.get_ledger(participant_type, profile_id, limit=limit)}
 
 
+@router.get("/guided-walk")
+async def guided_walk(config: MarketplaceConfig = Depends(get_config)):
+    """The fixed pair the guided demo walks through (``showcase.guided_walk``); ``pair`` is
+    null when no confirmed route lets a pair through yet."""
+    from app.modules.showcase import walk
+
+    return {"pair": await walk.anchor_pair(config)}
+
+
+@router.post("/guided-walk/slip")
+async def guided_walk_slip(undo: bool = Query(False), config: MarketplaceConfig = Depends(get_config)):
+    """Guided walk, "time passes": the target's dates move (or, with ``undo``, come back) and
+    the pair is re-scored. Demo deployments only."""
+    from app.modules.showcase import walk
+
+    return await walk.scripted_slip(config, undo=undo)
+
+
 @router.get("/market")
 async def market_shape(config: MarketplaceConfig = Depends(get_config)):
     """The market's own shape: its name, its participant types and their fields.

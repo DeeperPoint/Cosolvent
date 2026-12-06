@@ -330,6 +330,10 @@ async def get_profile(
     )
     if tier != "owner" and profile.get("status") != "active":
         raise NotFoundError("Profile not found")
+    if tier != "owner" and not is_admin:
+        from app.modules.profiles.privacy import guard_view
+
+        await guard_view(profile, current_user)  # hidden from this viewer by name: reads as missing
     if tier == "authenticated" and await is_sealed_from(
         str(current_user["_id"]), profile["user_id"], config
     ):

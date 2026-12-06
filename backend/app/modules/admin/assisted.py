@@ -103,13 +103,8 @@ async def create_assisted_profile(
         if await auth_repo.find_user_by_email(email):
             raise ConflictError("That email already has an account.")
         user = await auth_repo.create_user(email=email, password_hash=None, participant_type=participant_type)
-        claim = _new_claim_code()
-        await get_collection("users").update_one({"_id": str(user["_id"])}, {"$set": {
-            "has_onboarded": True,
-            "claim_code_hash": _hash_code(claim),
-            "claim_expires_at": (now + timedelta(days=CLAIM_DAYS)).isoformat(),
-            "claim_failures": 0,
-        }})
+        await get_collection("users").update_one({"_id": str(user["_id"])}, {"$set": {"has_onboarded": True}})
+        claim = await _set_claim(str(user["_id"]), now)
         profile = await profiles_repo.create_profile(
             user_id=str(user["_id"]),
             participant_type=participant_type,
@@ -142,6 +137,39 @@ async def create_assisted_profile(
         "claim_code": claim,
         "claim_expires_days": CLAIM_DAYS if claim else None,
     }
+
+
+async def _set_claim(user_id: str, now: datetime) -> str:
+    from app.core.database import get_collection
+
+    claim = _new_claim_code()
+    await get_collection("users").update_one({"_id": user_id}, {"$set": {
+        "claim_code_hash": _hash_code(claim),
+        "claim_expires_at": (now + timedelta(days=CLAIM_DAYS)).isoformat(),
+        "claim_failures": 0,
+    }})
+    return claim
+
+
+async def reissue_claim_code(user_id: str) -> dict[str, Any]:
+    """A new code for an account staff created that nobody has claimed yet: the code expired,
+    was voided after wrong tries, or was lost. The previous code stops working."""
+    from app.core.exceptions import ForbiddenError, NotFoundError
+    from app.modules.admin import repository as admin_repo
+    from app.modules.auth import repository as auth_repo
+
+    if is_demo():
+        raise ForbiddenError("There are no real accounts to claim in a demo.")
+    user = await admin_repo.get_user(user_id)
+    if not user:
+        raise NotFoundError("User not found")
+    full = await auth_repo.find_user_by_email(user["email"])
+    if (full or {}).get("password_hash"):
+        raise ConflictError("This account has already been claimed; the person can reset their password instead.")
+    if user.get("is_active") is False:
+        raise ConflictError("This account is deactivated; activate it first.")
+    claim = await _set_claim(str(user["_id"]), datetime.now(timezone.utc))
+    return {"user_id": str(user["_id"]), "claim_code": claim, "claim_expires_days": CLAIM_DAYS}
 
 
 async def claim_account(email: str, code: str, password: str) -> dict:

@@ -113,8 +113,10 @@ async def _precompute_matches_for_type(
 async def _precompute_qa_for_type(config: MarketplaceConfig, participant_type: str, label: str) -> tuple[int, list[str]]:
     cached = 0
     errors: list[str] = []
-    for template in _QA_TEMPLATES:
-        query = template.format(label=label)
+    # The market's own curated questions (showcase.questions) win; the generic templates
+    # are the fallback for a type with none.
+    curated = config.showcase.questions.get(participant_type)
+    for query in curated or [t.format(label=label) for t in _QA_TEMPLATES]:
         try:
             # No vertical filter: `marketplace.yaml`/MarketplaceConfig doesn't retain
             # the domain-schema's vertical slug post-compilation (only display name/

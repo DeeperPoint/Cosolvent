@@ -35,6 +35,24 @@ async def search(
     normalized_filters = dict(filters or {})
     _validate_filters(config, search_types, normalized_filters, viewer_tier)
 
+    # Plain words ("barley growers in Canada, 500+ tonnes") read into exact conditions on the
+    # fields this searcher may see (discovery.plain_query). Private fields are never used.
+    if query and participant_type and config.discovery.plain_query.enabled \
+            and participant_type in config.profile_schemas:
+        from app.engine.visibility_engine import _allowed_discovery_visibilities
+        from app.modules.discovery.plain_query import interpret
+
+        searched_schema = config.profile_schemas[participant_type]
+        visible = _allowed_discovery_visibilities(config, viewer_tier) - {"private"}
+        allowed = {f.name for f in searched_schema.all_fields if f.visibility in visible}
+        reading = interpret(config, participant_type, query, allowed)
+        if reading.conditions:
+            res = await _search_plain_words(
+                config=config, query=query, reading=reading, filters=normalized_filters,
+                type_slug=participant_type, viewer_tier=viewer_tier, page=page, page_size=page_size,
+            )
+            return await _drop_hidden(config, res, viewer)
+
     ai_cfg = config.discovery.ai
     if ai_cfg.profile_retrieval_mode == "rag_strict":
         docs, total = await _search_rag_strict(
@@ -68,7 +86,70 @@ async def search(
             "ai_profile": doc.get("ai_profile") if viewer_tier == "owner" else None,
         })
 
-    return {"results": serialized, "total": total, "page": page, "page_size": page_size}
+    return await _drop_hidden(
+        config, {"results": serialized, "total": total, "page": page, "page_size": page_size}, viewer
+    )
+
+
+async def _drop_hidden(config: MarketplaceConfig, res: dict[str, Any], viewer: dict[str, Any] | None) -> dict[str, Any]:
+    """Leave out profiles that hid from browse and search, or from this viewer by name
+    (``privacy.hiding``; profiles/privacy.py). Nothing to do when no type may hide."""
+    if not config.privacy.hiding:
+        return res
+    from app.modules.profiles.privacy import hidden_profile_ids
+
+    hidden = await hidden_profile_ids(viewer, browsing=True)
+    if hidden:
+        before = len(res.get("results", []))
+        res["results"] = [r for r in res.get("results", []) if str(r.get("id")) not in hidden]
+        res["total"] = max(0, int(res.get("total") or 0) - (before - len(res["results"])))
+    return res
+
+
+async def _search_plain_words(
+    *, config: MarketplaceConfig, query: str, reading: Any, filters: dict[str, Any], type_slug: str,
+    viewer_tier: ViewerTier, page: int, page_size: int,
+) -> dict[str, Any]:
+    """Every profile meeting all the conditions read from the words, ranked by how close the
+    whole sentence is to the profile (vector search), then by the words left over. The response
+    also says how the words were read (``understood``) and what was left (``leftover``)."""
+    from app.modules.discovery.plain_query import matches
+
+    schema = config.profile_schemas[type_slug]
+    searchable = [f.name for f in schema.all_fields if f.searchable]
+    docs = await repo.search_profiles(participant_type=type_slug, filters=filters, text_query=None,
+                                      searchable_fields=searchable, skip=0, limit=None)
+    kept = [d for d in docs if matches(d.get("fields", {}) or {}, reading.conditions)]
+
+    vector_scores: dict[str, float] = {}
+    if config.discovery.ai.vector_search_enabled and kept:
+        try:
+            from app.modules.ai.embedding_client import get_embedding
+
+            rows = await search_vectors(await get_embedding(query), top_k=config.discovery.ai.max_vector_candidates,
+                                        filter_dict={"participant_type": [type_slug]})
+            vector_scores = {row["id"]: float(row["score"]) for row in rows}
+        except Exception:
+            logger.warning("Vector ranking failed for a plain-words search; using word matches", exc_info=True)
+
+    ranked = sorted(
+        kept,
+        key=lambda d: (vector_scores.get(str(d["_id"]), 0.0),
+                       _lexical_score(reading.leftover, d.get("fields", {}) or {}, searchable)),
+        reverse=True,
+    )
+    results = [
+        {
+            "id": str(d["_id"]),
+            "participant_type": type_slug,
+            "fields": filter_fields_for_discovery(config, schema, d.get("fields", {}) or {}, viewer_tier),
+            "score": vector_scores.get(str(d["_id"])),
+            "ai_profile": None,
+        }
+        for d in _paginate(ranked, max(page, 1), page_size)
+    ]
+    return {"results": results, "total": len(ranked), "page": page, "page_size": page_size,
+            "understood": reading.understood(), "leftover": reading.leftover}
 
 
 async def list_type(
@@ -107,7 +188,9 @@ async def list_type(
         }
         for doc in docs
     ]
-    return {"results": serialized, "total": total, "page": page, "page_size": page_size}
+    return await _drop_hidden(
+        config, {"results": serialized, "total": total, "page": page, "page_size": page_size}, viewer
+    )
 
 
 def _resolve_discovery_viewer_tier(config: MarketplaceConfig, viewer: dict[str, Any] | None) -> ViewerTier:

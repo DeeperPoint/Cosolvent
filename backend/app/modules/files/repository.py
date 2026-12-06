@@ -50,6 +50,11 @@ async def delete_file(file_id: str) -> None:
     await get_collection("files").delete_one({"_id": file_id})
 
 
+async def list_files_for_user(user_id: str) -> list[dict]:
+    cursor = get_collection("files").find({"user_id": user_id}).sort("created_at", 1)
+    return await cursor.to_list(length=500)
+
+
 async def list_files_for_profile(profile_id: str) -> list[dict]:
     cursor = get_collection("files").find({"profile_id": profile_id})
     return await cursor.to_list(length=100)

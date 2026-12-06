@@ -32,9 +32,18 @@ async def _run(path: Path, config_path: str, mode: str, do_index: bool):
 
 
 def load_population(path: str, config_path: str, mode: str = "demo", do_index: bool = True) -> bool:
+    from app.core.config import settings
+    from app.core.demo_policy import population_mode, population_mode_allowed
+
     p = Path(path)
     if not p.exists():
         print(f"File not found: {path}")
+        return False
+    # Same rule as the API's import: a demo deployment loads only watermarked synthetic
+    # records, production only real ones (app/core/demo_policy.py).
+    if not population_mode_allowed(mode):
+        print(f"--mode {mode} doesn't match this deployment: DEMO_MODE={settings.demo_mode} "
+              f"loads only mode={population_mode()} populations")
         return False
     res = asyncio.run(_run(p, config_path, mode, do_index))
     print(

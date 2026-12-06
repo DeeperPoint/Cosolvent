@@ -201,3 +201,23 @@ async def test_every_admin_is_notified_with_a_config_driven_summary():
 async def test_admin_notification_failure_never_blocks_submission():
     with patch.object(profiles_service, "get_collection", side_effect=RuntimeError("db down")):
         await profiles_service._notify_admins_of_application({"_id": "app-1"}, "producer", {}, _agri())
+
+
+# ── the one-off merge of conversations duplicated before one-per-pair ──────
+
+def test_merge_plan_keeps_the_most_useful_conversation_per_pair():
+    import importlib.util
+
+    path = Path(__file__).resolve().parents[2] / "scripts" / "merge_duplicate_conversations.py"
+    spec = importlib.util.spec_from_file_location("merge_dupes", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    a, b, c = {"user_id": "a"}, {"user_id": "b"}, {"user_id": "c"}
+    convs = [
+        {"id": "old-active", "participants": [a, b], "status": "active", "updated_at": "2026-01-01"},
+        {"id": "new-closed", "participants": [b, a], "status": "closed", "updated_at": "2026-06-01"},
+        {"id": "newer-active", "participants": [a, b], "status": "active", "updated_at": "2026-03-01"},
+        {"id": "alone", "participants": [a, c], "status": "pending", "updated_at": "2026-02-01"},
+    ]
+    assert module.plan_merges(convs) == [("newer-active", ["old-active", "new-closed"])]

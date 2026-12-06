@@ -209,11 +209,50 @@ class MatchSlot(StrictModel):
     #                       tags (a list, or one tag): the share of questions BOTH sides
     #                       answered where they chose the same option. A question only one
     #                       side answered counts neither for nor against.
+    #   reachability      — can the two sides actually meet? 1.0 when every one of the
+    #                       slot's fields (e.g. region) is the same on both sides; otherwise
+    #                       the best ``reach.ways`` score whose condition holds (a way across:
+    #                       the buyer collects, both sides travel, ...), else 0.0. Then each
+    #                       ``reach.factors`` whose condition holds multiplies the score
+    #                       (a shortfall that lowers the fit without blocking anyone).
     comparator: Literal[
         "scalar_eq", "jaccard", "numeric_proximity", "window_overlap",
-        "window_coverage", "answer_agreement",
+        "window_coverage", "answer_agreement", "reachability",
     ] = "scalar_eq"
     weight: float = Field(ge=0.0, le=1.0)
+    reach: "ReachRules | None" = None
+
+    @model_validator(mode="after")
+    def _reach_only_for_reachability(self) -> "MatchSlot":
+        if self.reach is not None and self.comparator != "reachability":
+            raise ValueError(f"matching slot '{self.name}': 'reach' only applies to comparator reachability")
+        return self
+
+
+class ReachWay(StrictModel):
+    """One way two sides in different places can still meet. ``when`` is a route-style
+    condition: ``{field, op, value}`` read from the candidate, ``side: searcher`` to read the
+    searching profile, ``value_field`` to compare with the searcher's own value, or
+    ``all: [...]`` for several at once."""
+    score: float = Field(ge=0.0, le=1.0)
+    label: str = ""
+    when: dict[str, Any]
+
+
+class ReachFactor(StrictModel):
+    """Multiplies the reachability score when ``when`` holds (e.g. 0.5 when the buyer needs
+    refrigerated transport and the supplier has none)."""
+    factor: float = Field(ge=0.0, le=1.0)
+    label: str = ""
+    when: dict[str, Any]
+
+
+class ReachRules(StrictModel):
+    ways: list[ReachWay] = []
+    factors: list[ReachFactor] = []
+
+
+MatchSlot.model_rebuild()
 
 
 class HardGate(StrictModel):
@@ -310,6 +349,28 @@ class MatchingConfig(StrictModel):
         return self.per_target.get(target_type) or self.default
 
 
+class PlainQueryNumber(StrictModel):
+    """Read "<n>+ <unit>", "at least <n> <unit>" or "under <n> <unit>" into a minimum or
+    maximum on a number field, e.g. ``{field: annual_production, units: [tonnes, t]}``."""
+    field: str
+    units: list[str] = Field(min_length=1)
+    #: how the reading is shown back ("at least 5 yrs"); default: the first unit
+    label: str | None = None
+
+
+class PlainQueryConfig(StrictModel):
+    """Plain-words search: words in the search box read into exact conditions on fields the
+    searcher may see. Every option of a visible select field names itself; ``synonyms`` adds
+    other words per field (``{field: {phrase: value or [values]}}``)."""
+    enabled: bool = False
+    #: limit the select fields read from options (default: every visible select field)
+    fields: list[str] | None = None
+    synonyms: dict[str, dict[str, str | list[str]]] = {}
+    numbers: list[PlainQueryNumber] = []
+    #: words to ignore on top of the built-in list (e.g. "grower", "supplier")
+    stopwords: list[str] = []
+
+
 class DiscoveryConfig(StrictModel):
     searchable_types: list[str]
     filter_fields: list[str] = []
@@ -317,9 +378,16 @@ class DiscoveryConfig(StrictModel):
     ai: AIDiscoveryConfig = AIDiscoveryConfig()
     access: DiscoveryAccessConfig = DiscoveryAccessConfig()
     matching: MatchingConfig = MatchingConfig()
+    plain_query: PlainQueryConfig = PlainQueryConfig()
 
 
 # ── Marketplace identity ─────────────────────────────────────────────────
+
+class AdminConfig(StrictModel):
+    """Admin console switches. ``allow_role_changes: false`` freezes who is an admin from the
+    console (a showing where nobody should be promoted); bootstrap still creates the first."""
+    allow_role_changes: bool = True
+
 
 class MarketplaceIdentity(StrictModel):
     name: str
@@ -479,6 +547,71 @@ def _default_deal_instruments() -> list[DealInstrument]:
     ]
 
 
+# ── Participant privacy, media, showcase walk ────────────────────────────
+
+class HidingRule(StrictModel):
+    """Participants of type ``who`` may hide by name from profiles of ``from_types`` (those see
+    nothing of them: not in matches, browse, search, the profile page or its media), and, when
+    ``browse`` is true, from browse and search entirely (matching may still propose them)."""
+    who: str
+    from_types: list[str] = []
+    browse: bool = True
+
+
+class InterestRule(StrictModel):
+    """``sender`` participants may tell a ``receiver`` profile they are interested without
+    writing first or being named; the receiver is notified once."""
+    sender: str
+    receiver: str
+
+
+class PrivacyConfig(StrictModel):
+    hiding: list[HidingRule] = []
+    interest: list[InterestRule] = []
+
+
+class MediaKind(StrictModel):
+    """One kind of photo or file a participant type can attach to its profile. Stored as an
+    upload under the kind's ``name`` (never as a profile field), so it can't reach discovery,
+    matching or an AI summary.
+
+    ``shown``: ``any`` (any logged-in user who may see the profile), ``after_opt_in`` (the two
+    have an accepted conversation or share a deal) or ``after_reveal`` (they share a deal past
+    its anonymous stage). ``role``: ``avatar`` (the one picture shown beside the profile),
+    ``gallery`` or ``document``."""
+    name: str
+    label: str | None = None
+    kind: Literal["image", "document"] = "image"
+    role: Literal["avatar", "gallery", "document"] = "gallery"
+    max: int = Field(default=1, ge=1, le=50)
+    shown: Literal["any", "after_opt_in", "after_reveal"] = "any"
+
+
+class GuidedWalkSlip(StrictModel):
+    """"Time passes" in the guided walk: the target's ``field`` (a date range) moves by ``days``
+    and the pair is re-scored; ``slot`` names the score shown before and after."""
+    field: str
+    days: int = Field(default=60, ge=1, le=365)
+    slot: str | None = None
+
+
+class GuidedWalkConfig(StrictModel):
+    """The fixed pair a guided demo walks through, chosen the same way every time: the
+    highest-scoring (searcher, target) pair among synthetic profiles that a confirmed route
+    lets through a rule (``gate``; default any rule set for every searcher)."""
+    searcher_type: str
+    target_type: str
+    gate: str | None = None
+    slip: GuidedWalkSlip | None = None
+
+
+class ShowcaseConfig(StrictModel):
+    """Mode-1 showcase tuning. ``questions`` maps a participant type to curated "Ask about
+    this" questions precomputed for it (a type with none uses the generic templates)."""
+    questions: dict[str, list[str]] = {}
+    guided_walk: GuidedWalkConfig | None = None
+
+
 # ── Root config ──────────────────────────────────────────────────────────
 
 class MarketplaceConfig(StrictModel):
@@ -493,6 +626,11 @@ class MarketplaceConfig(StrictModel):
     # Deal-assembly layer (optional; sensible defaults so existing configs keep working).
     story_progression: StoryProgressionConfig = StoryProgressionConfig()
     deal_instruments: list[DealInstrument] = []
+    admin: AdminConfig = AdminConfig()
+    privacy: PrivacyConfig = PrivacyConfig()
+    #: per participant type, the photos and files its profiles can carry
+    media: dict[str, list[MediaKind]] = {}
+    showcase: ShowcaseConfig = ShowcaseConfig()
 
     # ── helpers ───────────────────────────────────────────────────────
     def get_type(self, slug: str) -> ParticipantType | None:
@@ -664,7 +802,112 @@ class MarketplaceConfig(StrictModel):
                     f"story_progression.party_label_fields: '{fld}' is not a field of '{t}'"
                 )
 
+        self._validate_market_features(slugs)
         return self
+
+    def _field_of(self, type_slug: str, name: str) -> FieldDefinition | None:
+        schema = self.profile_schemas.get(type_slug)
+        return schema.get_field(name) if schema else None
+
+    def _any_field(self, name: str) -> FieldDefinition | None:
+        return next((f for t in self.profile_schemas for f in [self._field_of(t, name)] if f), None)
+
+    def _validate_market_features(self, slugs: set[str]) -> None:
+        """Plain-words search, hiding, media, reachability and the guided walk name types and
+        fields; a typo would otherwise switch a feature off silently."""
+        pq = self.discovery.plain_query
+        for fname, words in pq.synonyms.items():
+            fd = self._any_field(fname)
+            if fd is None:
+                raise ValueError(f"discovery.plain_query.synonyms: unknown field '{fname}'")
+            if fd.visibility == "private":
+                raise ValueError(f"discovery.plain_query.synonyms: '{fname}' is private and can't be searched")
+            if fd.options:
+                for phrase, value in words.items():
+                    for v in value if isinstance(value, list) else [value]:
+                        if v not in fd.options:
+                            raise ValueError(
+                                f"discovery.plain_query.synonyms: '{phrase}' maps to '{v}', "
+                                f"which is not an option of '{fname}'"
+                            )
+        for num in pq.numbers:
+            fd = self._any_field(num.field)
+            if fd is None or fd.type != "number":
+                raise ValueError(f"discovery.plain_query.numbers: '{num.field}' is not a number field")
+        for fname in pq.fields or []:
+            if self._any_field(fname) is None:
+                raise ValueError(f"discovery.plain_query.fields: unknown field '{fname}'")
+
+        for rule in self.privacy.hiding:
+            for t in [rule.who, *rule.from_types]:
+                if t not in slugs:
+                    raise ValueError(f"privacy.hiding: unknown participant type '{t}'")
+        for irule in self.privacy.interest:
+            for t in (irule.sender, irule.receiver):
+                if t not in slugs:
+                    raise ValueError(f"privacy.interest: unknown participant type '{t}'")
+
+        seen: set[str] = set()
+        for t, kinds in self.media.items():
+            if t not in slugs:
+                raise ValueError(f"media: unknown participant type '{t}'")
+            avatars = [k for k in kinds if k.role == "avatar"]
+            if len(avatars) > 1:
+                raise ValueError(f"media.{t}: only one kind can be the avatar")
+            for k in kinds:
+                if not _ROLE_SLUG_RE.match(k.name):
+                    raise ValueError(f"media.{t}: invalid kind name '{k.name}'")
+                if k.name in seen or k.name in _RESERVED_FILE_CATEGORIES:
+                    raise ValueError(f"media: kind name '{k.name}' is already used")
+                seen.add(k.name)
+                if k.role in ("avatar", "gallery") and k.kind != "image":
+                    raise ValueError(f"media.{t}.{k.name}: an {k.role} must be an image")
+                if k.role == "avatar" and k.max != 1:
+                    raise ValueError(f"media.{t}.{k.name}: an avatar holds one picture (max: 1)")
+
+        profiles = [self.discovery.matching.default, *self.discovery.matching.per_target.values()]
+        for mp in profiles:
+            for slot in (mp.slots if mp else []):
+                if slot.comparator != "reachability" or slot.reach is None:
+                    continue
+                reach_rules: list[ReachWay | ReachFactor] = [*slot.reach.ways, *slot.reach.factors]
+                for reach_rule in reach_rules:
+                    for cond in _flatten_condition(reach_rule.when):
+                        for key in ("field", "value_field"):
+                            name = cond.get(key)
+                            if name and self._any_field(name) is None:
+                                raise ValueError(
+                                    f"matching slot '{slot.name}': reach condition names unknown field '{name}'"
+                                )
+                        if not cond.get("field"):
+                            raise ValueError(f"matching slot '{slot.name}': each reach condition needs a field")
+
+        walk = self.showcase.guided_walk
+        if walk is not None:
+            for t in (walk.searcher_type, walk.target_type):
+                if t not in slugs:
+                    raise ValueError(f"showcase.guided_walk: unknown participant type '{t}'")
+            if walk.slip is not None:
+                fd = self._field_of(walk.target_type, walk.slip.field)
+                if fd is None or fd.type != "date_range":
+                    raise ValueError(
+                        f"showcase.guided_walk.slip: '{walk.slip.field}' is not a date_range field "
+                        f"of '{walk.target_type}'"
+                    )
+        for t in self.showcase.questions:
+            if t not in slugs:
+                raise ValueError(f"showcase.questions: unknown participant type '{t}'")
+
+
+def _flatten_condition(cond: dict[str, Any]) -> list[dict[str, Any]]:
+    """The leaf predicates of a route-style condition (``all`` nests them)."""
+    if cond.get("all") is not None:
+        return [leaf for sub in cond.get("all") or [] for leaf in _flatten_condition(sub)]
+    return [cond]
+
+
+# File categories the files module already uses; a media kind can't take one of their names.
+_RESERVED_FILE_CATEGORIES = {"onboarding", "profile", "general", "evidence", "document"}
 
 
 def load_marketplace_config(path: str | Path) -> MarketplaceConfig:
