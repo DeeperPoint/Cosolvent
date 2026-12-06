@@ -17,7 +17,7 @@ def step_profile_schemas(slugs: list[str]) -> dict:
 
     for slug in slugs:
         console.print(f"\n[cyan]Profile schema for '{slug}':[/cyan]")
-        sections = []
+        sections: list[dict] = []
 
         while True:
             section_name = questionary.text(

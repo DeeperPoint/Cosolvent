@@ -15,7 +15,7 @@ def step_discovery_config(slugs: list[str], all_field_names: list[str]) -> dict:
         "Which types are searchable?", choices=slugs
     ).ask() or slugs[:1]
 
-    filter_fields = []
+    filter_fields: list[str] = []
     if all_field_names:
         filter_fields = questionary.checkbox(
             "Which fields should be filterable?", choices=sorted(all_field_names)

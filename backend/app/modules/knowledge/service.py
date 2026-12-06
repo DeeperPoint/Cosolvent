@@ -12,6 +12,7 @@ import logging
 import re
 import uuid
 from pathlib import PurePosixPath
+from collections.abc import Sequence
 from typing import Any
 
 from sqlalchemy import case, delete, desc, false, func, insert, or_, select, tuple_, update
@@ -424,7 +425,7 @@ async def search_reference_library(
     return _fuse(vector_rows, lexical_rows, top_k=top_k)
 
 
-def _fuse(vector_rows: list[Any], lexical_rows: list[Any], *, top_k: int) -> list[dict[str, Any]]:
+def _fuse(vector_rows: Sequence[Any], lexical_rows: Sequence[Any], *, top_k: int) -> list[dict[str, Any]]:
     """Reciprocal Rank Fusion over the two rankers' positions."""
     payloads: dict[str, dict[str, Any]] = {}
     fused: dict[str, float] = {}
@@ -529,7 +530,7 @@ async def set_gap_status(gap_id: str, status: str) -> bool:
             .values(status=status)
         )
         await session.commit()
-    return bool(result.rowcount)
+    return bool(getattr(result, "rowcount", 0))  # an UPDATE result carries rowcount
 
 
 async def maybe_record_gate_gap(
@@ -681,7 +682,9 @@ async def set_escape_hatch_status(hatch_id: str, status: str) -> bool:
             .values(status=status)
         )
         await session.commit()
-    return bool(result.rowcount)
+    return bool(getattr(result, "rowcount", 0))  # an UPDATE result carries rowcount
+
+
 # ── Grounded domain Q&A over the reference library ────────────────────────────
 
 # Sentinel the model must emit when the excerpts cannot answer the question.

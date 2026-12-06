@@ -15,7 +15,7 @@ participant_types:
     role: "supply"
     permissions:
       can_list: true
-      can_search: ["provider"]             # sellers search transport providers
+      can_search: true                     # sellers search transport providers (search is not limited by target type)
       can_initiate_conversation: true      # so they can reach the providers they find
       can_receive_conversation: true
       can_share_private_assets: true
@@ -29,7 +29,7 @@ participant_types:
     role: "demand"
     permissions:
       can_list: false
-      can_search: ["seller", "provider"]   # buyers search sellers + providers
+      can_search: true                     # buyers search sellers + providers
       can_initiate_conversation: true
       can_receive_conversation: true
       can_share_private_assets: false
@@ -42,7 +42,7 @@ participant_types:
     role: "supply"
     permissions:
       can_list: true
-      can_search: []                       # providers cannot search; they get found
+      can_search: false                    # providers cannot search; they get found
       can_initiate_conversation: false     # follows from no search — nothing to initiate to
       can_receive_conversation: true
       can_share_private_assets: true

@@ -19,7 +19,7 @@ async def get_dashboard_stats() -> dict[str, Any]:
 
     # Per-type counts
     type_counts: dict[str, int] = {}
-    pipeline = [
+    pipeline: list[dict[str, Any]] = [
         {"$match": {"status": "active"}},
         {"$group": {"_id": "$participant_type", "count": {"$sum": 1}}},
     ]

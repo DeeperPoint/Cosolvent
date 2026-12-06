@@ -19,7 +19,7 @@ from typing import Any
 
 from app.core.exceptions import AppError, ForbiddenError, NotFoundError, ServiceUnavailableError
 from app.core.marketplace_config import MarketplaceConfig
-from app.engine.visibility_engine import filter_fields_for_discovery
+from app.engine.visibility_engine import ViewerTier, filter_fields_for_discovery
 from app.modules.discovery import vector_service
 from app.modules.discovery.match_story import build_match_story
 from app.modules.knowledge import active_escape_hatches, maybe_record_gate_gap
@@ -88,7 +88,7 @@ async def suggested_matches(
 
     # Admins see all fields on candidate profiles; owners see counterpart profiles
     # as an authenticated peer (which honors discovery.result_visibility).
-    candidate_tier = "owner" if is_admin else "authenticated"
+    candidate_tier: ViewerTier = "owner" if is_admin else "authenticated"
 
     # When the marketplace declares a matching profile for this target, use the
     # config-driven weighted-slot + hard-gate model; otherwise fall back to the

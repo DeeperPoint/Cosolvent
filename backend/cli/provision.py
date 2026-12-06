@@ -27,7 +27,7 @@ import asyncio
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 STAGES = ("preflight", "configure", "admin", "knowledge", "contract", "population", "routes", "precompute")
 RUN_ORDER = STAGES[1:]
@@ -340,7 +340,8 @@ async def population(plan: ProvisionPlan) -> StageResult:
 
     config = load_marketplace_config(plan.config_path)
     records = load_population_file(plan.population)
-    res = await import_population(config, records, mode=plan.mode, do_index=plan.index)
+    mode: Literal["demo", "production"] = "production" if plan.mode == "production" else "demo"
+    res = await import_population(config, records, mode=mode, do_index=plan.index)
 
     rejected = res.rejected_watermark + res.skipped_invalid
     detail = (

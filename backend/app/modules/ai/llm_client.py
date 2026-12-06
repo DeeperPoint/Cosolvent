@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import logging
+from typing import cast
+
+from openai.types.chat import ChatCompletionMessageParam
 
 from app.core.exceptions import ServiceUnavailableError
 from app.modules.ai import repository as repo
@@ -40,7 +43,8 @@ async def generate(
     try:
         response = await client.chat.completions.create(
             model=model,
-            messages=messages,
+            # Callers pass plain {"role", "content"} dicts, which is what these params are.
+            messages=cast(list[ChatCompletionMessageParam], messages),
             temperature=temp,
             max_tokens=max_tok,
             **kwargs,

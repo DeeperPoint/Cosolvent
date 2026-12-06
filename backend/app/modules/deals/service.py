@@ -960,7 +960,7 @@ async def demo_agree(deal_id: str, caller: dict[str, Any], config: MarketplaceCo
 
     # 1) Mirror disclosure-advance consents the human already started.
     consents = await repo.list_consents_for_deal(deal_id)
-    adv_targets = {c.get("target") for c in consents if c.get("scope") == "disclosure_advance" and c.get("target")}
+    adv_targets = {str(c["target"]) for c in consents if c.get("scope") == "disclosure_advance" and c.get("target")}
     for target in sorted(adv_targets):
         for p in _principals(deal):
             already = any(c.get("scope") == "disclosure_advance" and c.get("target") == target

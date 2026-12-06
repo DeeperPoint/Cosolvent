@@ -146,6 +146,8 @@ async def close_conversation(conv_id: str, user: dict) -> dict[str, Any]:
     conv = await _get_conversation_or_404(conv_id)
     _assert_participant(conv, user_id)
     updated = await repo.update_conversation_status(conv_id, "closed")
+    if updated is None:  # deleted between the read above and this write
+        raise NotFoundError("Conversation not found")
     return _serialize(updated)
 
 

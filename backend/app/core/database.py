@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import Select, String, and_, cast, func, not_, or_, select, text, update
+from sqlalchemy import Select, String, and_, cast, false, func, not_, or_, select, text, true, update
 from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.types import Integer
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
@@ -416,7 +416,7 @@ class CollectionProxy:
                 if not isinstance(options, list):
                     return None, False
                 if not options:
-                    return text("false"), True
+                    return false(), True
                 conditions: list[ColumnElement[bool]] = []
                 fully_supported = True
                 for value in options:
@@ -452,7 +452,7 @@ class CollectionProxy:
                 if not isinstance(options, list):
                     return None, False
                 if not options:
-                    return text("true"), True
+                    return true(), True
                 conditions_all: list[ColumnElement[bool]] = []
                 fully_supported_all = True
                 for value in options:
@@ -481,7 +481,7 @@ class CollectionProxy:
         parts = [part for part in dotted_path.split(".") if part]
         if not parts:
             return None
-        expr = self.table.c.data
+        expr: Any = self.table.c.data
         for part in parts:
             expr = expr[part]
         return expr.astext
