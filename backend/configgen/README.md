@@ -1,6 +1,6 @@
 # configgen — Domain schema → `marketplace.yaml` generator
 
-The MarketForge "Domain schema → `marketplace.yaml`" connector (Forge ROADMAP §7).
+The MarketForge "Domain schema → `marketplace.yaml`" connector.
 It turns a CommonContext domain schema (`<vertical>_schema.yaml`) into a Cosolvent
 `marketplace.yaml`, guaranteed to validate against the real `MarketplaceConfig` model.
 
@@ -16,22 +16,25 @@ also passes the compiler front-end `normalize_to_ir`, i.e. the output compiles.)
 ```bash
 cd backend
 
+# -o ../marketplace.yaml writes the repo-root file that `make compile` reads
+
 # Standalone
 .venv/bin/python -m configgen \
     --domain-schema ../../CommonContext/schemas/grain_trade_schema.yaml \
-    --name "Prairie Grain Trade" -o marketplace.yaml --provenance
+    --name "Prairie Grain Trade" -o ../marketplace.yaml --provenance
 
 # Or as a Cosolvent CLI subcommand
 .venv/bin/python -m cli generate-config \
     --domain-schema ../../CommonContext/schemas/grain_trade_schema.yaml \
-    -o marketplace.yaml
+    -o ../marketplace.yaml
 ```
 
 The CLI (`python -m configgen`) always requires `OPENROUTER_API_KEY` — enrichment and
 repair are mandatory there, both running on Claude via OpenRouter (`--model` or
-`OPENROUTER_MODEL` to override). The fully deterministic, no-LLM path is available at
-the library level — call `generate_from_schema(schema_path)` with no `llm_client` — and
-is how `configgen/tests` runs offline.
+`OPENROUTER_MODEL` to override). The `python -m cli generate-config` form has no
+`--model` flag; set `OPENROUTER_MODEL` there. The fully deterministic, no-LLM path is
+available at the library level — call `generate_from_schema(schema_path)` with no
+`llm_client` — and is how `configgen/tests` runs offline.
 
 ## Pipeline
 
@@ -70,8 +73,9 @@ domain schema ─▶ extract.py ─▶ MarketDefinition ─▶ assemble.py ─�
   (reported on stdout and on `ParticipantDef.collapsed_subtypes`) — now the overflow case,
   not the default. See `extract.py::_facilitator_participants` and
   `configgen/tests/test_facilitator_expansion.py`.
-- **Config drift caught:** the committed root `marketplace.yaml` uses `can_search: [list]`,
-  but the model declares `can_search: bool`. This generator emits the model-valid `bool`.
+- **Config drift caught:** `marketplace.demo.yaml` still uses `can_search: [list]`, but the
+  model declares `can_search: bool`, so that file does not validate. This generator emits
+  the model-valid `bool`.
 - **LLM enrichment is wired in.** The deterministic baseline projects identity +
   role-appropriate vocabulary fields; when `generate_from_schema` is given an
   `llm_client`, it runs `enrich.py` on the assembled draft before validation to refine
@@ -88,4 +92,6 @@ cd backend && .venv/bin/python -m pytest configgen/tests -v
 ```
 
 Fully offline (no LLM). Golden test: the real grain schema → a config that both validates
-and round-trips through the validator from disk.
+and round-trips through the validator from disk. The golden grain tests need a sibling
+`CommonContext` checkout and skip without it. `make unit` and CI do not run
+`configgen/tests`.
