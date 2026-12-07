@@ -45,7 +45,7 @@ _VALID_ACCEPTED_TYPES = {"image", "pdf", "document"}
 class FieldDefinition(StrictModel):
     name: str
     label: str
-    type: Literal["text", "number", "select", "multi_select", "date", "file", "files", "rich_text", "location"]
+    type: Literal["text", "number", "select", "multi_select", "date", "date_range", "file", "files", "rich_text", "location"]
     required: bool = False
     options: list[str] | None = None
     accepted_types: list[str] | None = None
@@ -209,11 +209,40 @@ class HardGate(StrictModel):
     value: Any = None  # unused for op == "present"
 
 
+class BlockerRule(StrictModel):
+    """A mutual, symmetric pre-gate (GAP-18b): checked against BOTH sides of a
+    candidate pair, before scoring and before hard_gates. If either the viewer's
+    own field or the candidate's field equals ``blocks_value``, the pair never
+    proposes. Unlike HardGate, a blocker carries no reason and no per-gate entry
+    in score_breakdown -- the exclusion is indistinguishable from "no match
+    found" on both sides, which is the point: neither party learns whether they
+    or the other side was the one who failed it."""
+    name: str
+    field: str
+    blocks_value: Any = True
+
+
+class ScoreModifier(StrictModel):
+    """An additive, never-negative bonus to the composite score (GAP-18c).
+
+    Unlike a MatchSlot, a modifier sits outside the weights-sum-to-1.0 budget: it
+    is a bonus layered on top of the composite, so adding one never has to steal
+    weight from an existing dimension, and its absence never counts against a
+    candidate (floor is 0.0, never a penalty). No partial credit -- the field
+    being present (non-empty) adds the full ``max_bonus``; the *degree* of
+    evidence belongs to the prompt/curation layer, not the engine."""
+    name: str
+    field: str
+    max_bonus: float = Field(ge=0.0, le=1.0)
+
+
 class MatchProfile(StrictModel):
     """The scoring weight table + gates used against one target type."""
     vector_weight: float = Field(default=0.5, ge=0.0, le=1.0)
     slots: list[MatchSlot] = []
     hard_gates: list[HardGate] = []
+    blocker_screen: list[BlockerRule] = []
+    modifiers: list[ScoreModifier] = []
 
     @model_validator(mode="after")
     def _weights_sum_to_one(self) -> "MatchProfile":
@@ -516,6 +545,18 @@ class MarketplaceConfig(StrictModel):
                 if gate.field not in all_field_names:
                     raise ValueError(
                         f"Matching hard_gate '{gate.name}' references unknown field '{gate.field}'"
+                    )
+            for blocker in mp.blocker_screen:
+                if blocker.field not in all_field_names:
+                    raise ValueError(
+                        f"Matching blocker_screen rule '{blocker.name}' references unknown field "
+                        f"'{blocker.field}'"
+                    )
+            for modifier in mp.modifiers:
+                if modifier.field not in all_field_names:
+                    raise ValueError(
+                        f"Matching modifier '{modifier.name}' references unknown field "
+                        f"'{modifier.field}'"
                     )
 
         return self
