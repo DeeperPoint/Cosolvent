@@ -5,11 +5,13 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Query
 
 from app.core.dependencies import get_config, require_admin
+from app.core.exceptions import NotFoundError
 from app.core.marketplace_config import MarketplaceConfig
 from app.modules.admin import service
 from app.modules.admin.schemas import (
     ApplicationDecisionResponse,
     ApprovalAction,
+    AssistedProfileCreate,
     FAQCreate,
     FAQUpdate,
     ProfileStatusUpdate,
@@ -17,7 +19,11 @@ from app.modules.admin.schemas import (
 )
 from app.modules.ai.schemas import LLMSettingsUpdate, PromptUpdate, ProviderValidateRequest
 from app.modules.analytics.schemas import MarketOverview, MatchDensity
-from app.modules.knowledge.schemas import EscapeHatchCreate
+from app.modules.knowledge.schemas import (
+    EscapeHatchCreate,
+    EscapeHatchEvidenceUpdate,
+    EscapeHatchPreview,
+)
 from app.modules.showcase.schemas import PrecomputeRunResult
 
 router = APIRouter()
@@ -65,7 +71,7 @@ async def create_escape_hatch_route(
         condition=body.condition.model_dump(),
         rationale=body.rationale,
         vertical=body.vertical,
-        metadata={"source_gap_id": body.source_gap_id} if body.source_gap_id else {},
+        metadata={k: v for k, v in (("source_gap_id", body.source_gap_id), ("requires", body.requires)) if v},
         granting_authority=body.granting_authority,
         edition=body.edition,
         evidence_status=body.evidence_status,
@@ -74,6 +80,55 @@ async def create_escape_hatch_route(
     if body.source_gap_id:
         await set_gap_status(body.source_gap_id, "resolved")
     return {"id": hatch_id}
+
+
+@router.post("/escape-hatches/{hatch_id}/evidence")
+async def set_escape_hatch_evidence_route(
+    hatch_id: str, body: EscapeHatchEvidenceUpdate, user: dict = Depends(require_admin)
+):
+    """Confirm (or refute) a route's evidence. Only a cited, confirmed route unlocks gates."""
+    from app.modules.knowledge import set_escape_hatch_evidence
+
+    ok = await set_escape_hatch_evidence(hatch_id, body.evidence_status, body.granting_authority)
+    if not ok:
+        raise NotFoundError("Escape hatch not found")
+    return {"updated": True}
+
+
+@router.post("/escape-hatches/preview")
+async def preview_escape_hatch_route(
+    body: EscapeHatchPreview,
+    user: dict = Depends(require_admin),
+    config: MarketplaceConfig = Depends(get_config),
+):
+    """What a draft route would unlock, before it is saved. Nothing is written."""
+    from app.modules.discovery.coverage import gate_coverage
+
+    draft = {"gate_name": body.gate_name, "condition": body.condition.model_dump(exclude_none=True)}
+    return await gate_coverage(config, draft=draft)
+
+
+@router.get("/gate-coverage")
+async def gate_coverage_route(
+    user: dict = Depends(require_admin),
+    config: MarketplaceConfig = Depends(get_config),
+):
+    """Who each hard gate blocks, by the gated field's value, and who each route unlocks."""
+    from app.modules.discovery.coverage import gate_coverage
+
+    return await gate_coverage(config)
+
+
+@router.get("/analytics/reach")
+async def market_reach_route(
+    user: dict = Depends(require_admin),
+    config: MarketplaceConfig = Depends(get_config),
+):
+    """Engine-scored reach: how many counterparties actually rank each profile.
+    Runs one match per active searcher, so it is slow on a large market."""
+    from app.modules.discovery.coverage import market_reach
+
+    return await market_reach(config)
 
 
 @router.post("/escape-hatches/{hatch_id}/deactivate")
@@ -85,6 +140,59 @@ async def deactivate_escape_hatch_route(hatch_id: str, user: dict = Depends(requ
 
 
 # ── Dashboard & Config ───────────────────────────────────────────────────
+
+@router.get("/ai-profiles/pending")
+async def pending_ai_profiles(
+    user: dict = Depends(require_admin),
+    config: MarketplaceConfig = Depends(get_config),
+):
+    """Generated AI profile summaries awaiting approval, across every participant type."""
+    from app.modules.profiles import service as profiles_service
+
+    return {"profiles": await profiles_service.list_pending_ai_profiles(config)}
+
+
+@router.post("/assisted-profiles")
+async def create_assisted_profile(
+    body: AssistedProfileCreate,
+    user: dict = Depends(require_admin),
+    config: MarketplaceConfig = Depends(get_config),
+):
+    """Staff build a participant's profile with them (``admin/assisted.py``). Production returns
+    a one-time claim code for the participant; a demo saves a synthetic practice profile."""
+    from app.modules.admin.assisted import create_assisted_profile as create
+
+    return await create(config, user, body.participant_type, body.fields, body.consent, body.email)
+
+
+# Activity a showing leaves behind. Profiles are kept: the population is managed separately.
+DEMO_ACTIVITY_TABLES = (
+    "version_responses", "story_versions", "consent_records", "deal_ratings", "deals",
+    "messages", "conversation_participants", "conversations", "notifications",
+)
+
+
+@router.post("/demo/reset")
+async def reset_demo_activity(user: dict = Depends(require_admin)):
+    """Clear deals, conversations, messages, notifications and ratings after a showing, so the
+    next audience starts clean. Refused outside a demo deployment: in production these are
+    real people's records."""
+    from sqlalchemy import text
+
+    from app.core.database import session_scope
+    from app.core.demo_policy import is_demo
+    from app.core.exceptions import ForbiddenError
+
+    if not is_demo():
+        raise ForbiddenError("Reset is only available in a demo deployment; these are real records here.")
+    cleared: dict[str, int] = {}
+    async with session_scope() as session:
+        for table in DEMO_ACTIVITY_TABLES:
+            result = await session.execute(text(f"DELETE FROM {table}"))  # names are the constants above
+            cleared[table] = getattr(result, "rowcount", 0) or 0
+        await session.commit()
+    return {"cleared": cleared}
+
 
 @router.get("/dashboard")
 async def dashboard(
@@ -153,6 +261,24 @@ async def list_users(
     return await service.list_users(skip, limit)
 
 
+@router.get("/users-search")
+async def search_users(
+    q: str = Query(""),
+    role: str | None = Query(None, pattern="^(user|admin)$"),
+    participant_type: str | None = Query(None),
+    status: str | None = Query(None, pattern="^(active|deactivated)$"),
+    synthetic: bool | None = Query(None),
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    user: dict = Depends(require_admin),
+):
+    """Filtered user list with each user's profile summary, for the admin users screen."""
+    return await service.search_users(
+        q=q, role=role, participant_type=participant_type, status=status,
+        synthetic=synthetic, skip=skip, limit=limit,
+    )
+
+
 @router.get("/users/{user_id}")
 async def get_user(
     user_id: str,
@@ -166,8 +292,22 @@ async def update_user_role(
     user_id: str,
     body: UserRoleUpdate,
     user: dict = Depends(require_admin),
+    config: MarketplaceConfig = Depends(get_config),
 ):
+    if not config.admin.allow_role_changes:
+        from app.core.exceptions import ForbiddenError
+
+        raise ForbiddenError("Role changes are turned off for this market (admin.allow_role_changes)")
     return await service.update_user_role(user_id, body.role)
+
+
+@router.post("/users/{user_id}/claim-code")
+async def reissue_claim_code(user_id: str, user: dict = Depends(require_admin)):
+    """A fresh one-time claim code for an assisted account that hasn't been claimed yet
+    (the old code stops working). Production only."""
+    from app.modules.admin.assisted import reissue_claim_code as reissue
+
+    return await reissue(user_id)
 
 
 @router.post("/users/{user_id}/deactivate")

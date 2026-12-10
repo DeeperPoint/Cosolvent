@@ -31,10 +31,19 @@ from app.modules.profiles.register_request import MAX_REGISTER_UPLOAD_FILES
 logger = logging.getLogger("cosolvent")
 
 
+def _participant_type(user: dict) -> str:
+    """The caller's participant type. An account without one (an admin, say) has no
+    profile to draft or submit, so it gets a clear refusal instead of a crash further in."""
+    pt = user.get("participant_type")
+    if not pt:
+        raise AppError("Your account has no participant type, so it has no profile", status_code=422)
+    return str(pt)
+
+
 async def register(user: dict, config: MarketplaceConfig, fields: dict | None = None) -> dict:
     """Create a draft for a newly registered user, optionally with fields."""
     user_id = str(user["_id"])
-    pt = user.get("participant_type")
+    pt = _participant_type(user)
 
     existing = await repo.get_draft(user_id)
     if existing:
@@ -154,7 +163,43 @@ async def submit_application_without_account(
         await repo.delete_application(app_id)
         raise
 
+    await _notify_admins_of_application(app, participant_type, validated, config)
     return {"status": "pending_review", "application_id": app_id}
+
+
+async def _notify_admins_of_application(
+    app: dict, participant_type: str, fields: dict, config: MarketplaceConfig
+) -> None:
+    """Tell every admin a new application is waiting for review.
+
+    The summary is built from the type's ``communication.summary_fields`` (non-private
+    fields by construction), so it reads right for any marketplace. Best-effort: a
+    failure here never blocks the submission itself."""
+    try:
+        from app.modules.notifications.service import create_notification
+        from app.modules.profiles.labels import type_name
+
+        wanted = config.communication.summary_fields.get(participant_type, [])
+        parts = [type_name(config, participant_type)]
+        for key in wanted:
+            value = (fields or {}).get(key)
+            if _empty(value):
+                continue
+            parts.append(", ".join(map(str, value)) if isinstance(value, list) else str(value))
+        summary = " · ".join(p for p in parts if p)
+        admins = await get_collection("users").find({"role": "admin"}).to_list(length=100)
+        for admin in admins:
+            await create_notification(
+                user_id=str(admin["_id"]),
+                notification_type="application_submitted",
+                data={
+                    "application_id": str(app["_id"]),
+                    "participant_type": participant_type,
+                    "summary": summary,
+                },
+            )
+    except Exception:
+        logger.exception("Could not notify admins of application %s", app.get("_id"))
 
 
 async def get_draft(user: dict) -> dict:
@@ -167,7 +212,7 @@ async def get_draft(user: dict) -> dict:
 
 async def update_draft(user: dict, fields: dict, config: MarketplaceConfig) -> dict:
     user_id = str(user["_id"])
-    pt = user.get("participant_type")
+    pt = _participant_type(user)
 
     # Validate fields against config schema
     try:
@@ -190,7 +235,7 @@ async def update_draft(user: dict, fields: dict, config: MarketplaceConfig) -> d
 async def submit_draft(user: dict, config: MarketplaceConfig) -> dict:
     """Submit draft for approval (or auto-approve)."""
     user_id = str(user["_id"])
-    pt = user.get("participant_type")
+    pt = _participant_type(user)
     draft = await repo.get_draft(user_id)
     if not draft:
         raise NotFoundError("No draft found")
@@ -233,6 +278,7 @@ async def submit_draft(user: dict, config: MarketplaceConfig) -> dict:
             user_id=user_id,
             draft_id=draft_id,
         )
+        await _notify_admins_of_application(app, pt, draft["fields"], config)
         return {"status": "pending_review", "application_id": str(app["_id"])}
     else:
         # Auto-approve: create profile directly
@@ -284,8 +330,8 @@ async def get_profile(
     if not profile or profile["participant_type"] != type_slug:
         raise NotFoundError("Profile not found")
 
-    is_owner = current_user and str(current_user["_id"]) == profile["user_id"]
-    is_admin = current_user and current_user.get("role") == "admin"
+    is_owner = current_user is not None and str(current_user["_id"]) == profile["user_id"]
+    is_admin = current_user is not None and current_user.get("role") == "admin"
     tier = get_viewer_tier(
         is_authenticated=current_user is not None,
         is_owner=is_owner,
@@ -293,7 +339,11 @@ async def get_profile(
     )
     if tier != "owner" and profile.get("status") != "active":
         raise NotFoundError("Profile not found")
-    if tier == "authenticated" and await is_sealed_from(
+    if tier != "owner" and not is_admin:
+        from app.modules.profiles.privacy import guard_view
+
+        await guard_view(profile, current_user)  # hidden from this viewer by name: reads as missing
+    if tier == "authenticated" and current_user is not None and await is_sealed_from(
         str(current_user["_id"]), profile["user_id"], config
     ):
         # Confidential-matching disclosure protocol overrides the ordinary
@@ -336,6 +386,8 @@ async def update_profile(
         "fields": validated,
         "completeness": completeness,
     })
+    if updated is None:  # deleted between the read above and this write
+        raise NotFoundError("Profile not found")
     await _queue_profile_index(profile_id)
     return _profile_response(updated, config, "owner")
 
@@ -795,14 +847,14 @@ async def approve_application(app_id: str, feedback: str = "") -> dict:
     await _queue_profile_index(str(profile["_id"]))
 
     config = get_marketplace_config()
-    user = await get_collection("users").find_one({"_id": application["user_id"]})
-    if user and user.get("email"):
+    applicant = await get_collection("users").find_one({"_id": application["user_id"]})
+    if applicant and applicant.get("email"):
         pt = application.get("participant_type")
         onboarding = config.onboarding.get(pt) if pt else None
         welcome = onboarding.welcome_email_on_approval if onboarding else True
         await _ensure_password_and_notify_approval(
             application["user_id"],
-            user["email"],
+            applicant["email"],
             config.marketplace.name,
             welcome,
         )
@@ -896,6 +948,23 @@ async def ai_reject_profile(profile_id: str) -> dict:
 
 
 # ── Response helpers ──────────────────────────────────────────────────────
+
+async def list_pending_ai_profiles(config: MarketplaceConfig) -> list[dict]:
+    """Profiles with a generated AI summary awaiting moderation, across every type."""
+    out: list[dict] = []
+    for pt in config.participant_types:
+        for p in await repo.list_profiles(pt.slug, status="active", limit=1000):
+            if p.get("ai_profile_status") == "generated" and p.get("ai_profile_draft"):
+                out.append({
+                    "profile_id": str(p["_id"]),
+                    "participant_type": pt.slug,
+                    "ai_profile_draft": p["ai_profile_draft"],
+                    "ai_profile": p.get("ai_profile"),
+                    "is_synthetic": bool(p.get("is_synthetic")),
+                    "updated_at": str(p.get("ai_profile_updated_at") or ""),
+                })
+    return out
+
 
 def _draft_response(draft: dict) -> dict:
     return {

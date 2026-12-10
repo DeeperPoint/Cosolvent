@@ -9,13 +9,16 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import Select, String, and_, cast, func, not_, or_, select, text, update
+from sqlalchemy import Select, String, and_, cast, false, func, not_, or_, select, text, true, update
 from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.types import Integer
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
 from app.core.config import settings
 from app.core.db_schema import metadata, table_for_collection
+
+# Postgres advisory-lock key that serialises schema initialisation across processes.
+SCHEMA_INIT_LOCK_KEY = 7262021
 
 _engine: AsyncEngine | None = None
 _session_factory: async_sessionmaker[AsyncSession] | None = None
@@ -413,7 +416,7 @@ class CollectionProxy:
                 if not isinstance(options, list):
                     return None, False
                 if not options:
-                    return text("false"), True
+                    return false(), True
                 conditions: list[ColumnElement[bool]] = []
                 fully_supported = True
                 for value in options:
@@ -449,7 +452,7 @@ class CollectionProxy:
                 if not isinstance(options, list):
                     return None, False
                 if not options:
-                    return text("true"), True
+                    return true(), True
                 conditions_all: list[ColumnElement[bool]] = []
                 fully_supported_all = True
                 for value in options:
@@ -478,7 +481,7 @@ class CollectionProxy:
         parts = [part for part in dotted_path.split(".") if part]
         if not parts:
             return None
-        expr = self.table.c.data
+        expr: Any = self.table.c.data
         for part in parts:
             expr = expr[part]
         return expr.astext
@@ -508,6 +511,10 @@ async def connect_db() -> None:
     _db_proxy = DatabaseProxy()
 
     async with _engine.begin() as conn:
+        # The api, setup and worker containers start together. On a fresh database two of
+        # them racing through CREATE EXTENSION / create_all fail with "duplicate key". This
+        # transaction-scoped advisory lock makes them take turns; it is released at commit.
+        await conn.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": SCHEMA_INIT_LOCK_KEY})
         await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
         await conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm"))
         await conn.run_sync(metadata.create_all)

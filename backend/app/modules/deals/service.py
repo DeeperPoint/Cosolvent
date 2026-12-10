@@ -64,6 +64,14 @@ async def demo_open(caller: dict[str, Any], config: MarketplaceConfig) -> dict[s
             p for p in profiles
             if p.get("is_synthetic") and p.get("user_id") and p["user_id"] != caller["_id"]
         ]
+        # Only a counterparty the caller could actually deal with (no matching rule
+        # blocks the pair), so the walkthrough never opens onto a refusal.
+        caller_profile = await profiles_repo.get_profile_by_user(caller["_id"])
+        if caller_profile is not None:
+            from app.modules.discovery.matching import pair_block_reason
+
+            me: dict[str, Any] = caller_profile
+            synthetic = [p for p in synthetic if not await pair_block_reason(config, me, p)]
         if not synthetic:
             continue
         profile = random.choice(synthetic)
@@ -192,7 +200,9 @@ def _seed_system_fields(snapshot: dict[str, Any], deal: dict[str, Any]) -> dict[
     ]
     if principals and not seeded.get("parties"):
         seeded["parties"] = {"label": "parties",
-                             "value": [p.get("participant_type") or p.get("user_id") for p in principals]}
+                             "value": [p.get("display_name") or p.get("type_label")
+                                       or p.get("participant_type") or p.get("user_id")
+                                       for p in principals]}
     confirmed = [
         s for s in deal.get("facilitator_slots", [])
         if s.get("status") == "confirmed" and s.get("user_id")
@@ -238,6 +248,8 @@ async def _compose_and_publish(
     """
     deal_id = str(deal["_id"])
     disclosure = deal.get("disclosure_level", _disclosure_levels(config)[0])
+    # Each party in this market's words; named only past the anonymous stage.
+    deal = await _labelled(deal, config)
 
     responses = await repo.list_responses_for_deal(deal_id)
     consents = await repo.list_consents_for_deal(deal_id)
@@ -281,6 +293,44 @@ async def _compose_and_publish(
 
 
 # ── creation ──────────────────────────────────────────────────────────────────
+PAIR_BLOCKED = (
+    "A matching rule blocks this pair and no approved route covers it, so a deal can't start."
+)
+
+
+async def _blocked_pair_among(parties: list[dict[str, Any]], config: MarketplaceConfig) -> bool:
+    """True if any two principals with profiles are a pair matching would block.
+    The reason is logged, never returned: the blocker screen must not reveal who failed it."""
+    from app.modules.discovery.matching import pair_block_reason
+    from app.modules.profiles.repository import get_profile_by_user
+
+    found = [await get_profile_by_user(p["user_id"]) for p in parties]
+    profiles: list[dict[str, Any]] = [pp for pp in found if pp]
+    for i in range(len(profiles)):
+        for j in range(i + 1, len(profiles)):
+            reason = await pair_block_reason(config, profiles[i], profiles[j])
+            if reason:
+                logger.info("deal refused: pair %s/%s blocked (%s)",
+                            profiles[i].get("_id"), profiles[j].get("_id"), reason)
+                return True
+    return False
+
+
+async def _route_among(parties: list[dict[str, Any]], config: MarketplaceConfig) -> dict[str, Any] | None:
+    """The first approved route any two principals depend on, or None."""
+    from app.modules.discovery.matching import pair_route
+    from app.modules.profiles.repository import get_profile_by_user
+
+    found = [await get_profile_by_user(p["user_id"]) for p in parties]
+    profiles: list[dict[str, Any]] = [pp for pp in found if pp]
+    for i in range(len(profiles)):
+        for j in range(i + 1, len(profiles)):
+            route = await pair_route(config, profiles[i], profiles[j])
+            if route:
+                return route
+    return None
+
+
 async def create_deal(user: dict[str, Any], body: Any, config: MarketplaceConfig) -> dict[str, Any]:
     parties: list[dict[str, Any]]
 
@@ -319,6 +369,12 @@ async def create_deal(user: dict[str, Any], body: Any, config: MarketplaceConfig
     if len({p["user_id"] for p in parties}) < 2:
         raise AppError("A deal needs at least two distinct principals", 400)
 
+    # A pair a matching rule blocks, from EITHER side and with no approved route, can't
+    # start a deal whoever asks (a rule often sits on one side's matching only).
+    if await _blocked_pair_among(parties, config):
+        raise ForbiddenError(PAIR_BLOCKED)
+    route = await _route_among(parties, config)
+
     deal_doc = {
         "status": "active",
         "vertical": _vertical(config),
@@ -332,20 +388,74 @@ async def create_deal(user: dict[str, Any], body: Any, config: MarketplaceConfig
         "documents": [],
         "context": getattr(body, "context", None) or "",
         "created_by": user["_id"],
+        # The approved route the deal depends on (None when no hard rule applied); the
+        # brief states it and what it still requires.
+        "route": route,
     }
+    # The opening story about a party of a reviewing type (story_progression.opening_review_by)
+    # is held until that party has read it and struck any line they don't want on the record.
+    reviewer = _opening_reviewer(parties, user["_id"], config)
+    items = [ln.strip() for ln in (deal_doc["context"] or "").splitlines() if ln.strip()]
+    if reviewer and items:
+        deal_doc["opening_review"] = {"by": reviewer, "items": items, "status": "pending"}
     deal = await repo.create_deal(deal_doc)
 
-    # A match exists → the platform composes the first (anonymous) story version.
-    await _compose_and_publish(
-        deal,
-        config,
-        versions=[],
-        text_inputs=[deal_doc["context"]] if deal_doc["context"] else [],
-        composed_from={"origin": "match"},
-    )
-    await _notify([p["user_id"] for p in parties], exclude=user["_id"], ntype="deal_created",
-                  data={"deal_id": str(deal["_id"])})
+    if reviewer and deal_doc.get("opening_review"):
+        await _notify([reviewer], exclude=None, ntype="deal_opening_review",
+                      data={"deal_id": str(deal["_id"])})
+    else:
+        # A match exists → the platform composes the first (anonymous) story version.
+        await _compose_and_publish(
+            deal,
+            config,
+            versions=[],
+            text_inputs=[deal_doc["context"]] if deal_doc["context"] else [],
+            composed_from={"origin": "match"},
+        )
+        await _notify([p["user_id"] for p in parties], exclude=user["_id"], ntype="deal_created",
+                      data={"deal_id": str(deal["_id"])})
     return await _deal_view(str(deal["_id"]), user, config)
+
+
+def _opening_reviewer(parties: list[dict[str, Any]], opener_id: str, config: MarketplaceConfig) -> str | None:
+    """The party whose approval the opening story waits for, or None (review off, or the
+    opener is the only party of a reviewing type)."""
+    reviewing = set(config.story_progression.opening_review_by)
+    return next((p["user_id"] for p in parties
+                 if p.get("participant_type") in reviewing and p["user_id"] != opener_id), None)
+
+
+async def approve_opening(
+    deal_id: str, user: dict[str, Any], strike: list[int], config: MarketplaceConfig
+) -> dict[str, Any]:
+    """The reviewing party approves the opening story, minus any lines they struck; only
+    then is the first version composed and shown to the other side. Struck lines never
+    reach the record."""
+    deal = await _get_or_404(deal_id)
+    _assert_party(deal, user["_id"])
+    _assert_not_terminal(deal)
+    review = deal.get("opening_review") or {}
+    if review.get("status") != "pending":
+        raise ConflictError("There is no opening story waiting for approval")
+    if review.get("by") != user["_id"]:
+        raise ForbiddenError("Only the party the opening story is about can approve it")
+    items = list(review.get("items") or [])
+    struck = sorted({i for i in strike or [] if 0 <= i < len(items)})
+    kept = [ln for i, ln in enumerate(items) if i not in struck]
+    context = "\n".join(kept)
+    await repo.update_deal(deal_id, {
+        "context": context,
+        "opening_review": {"by": review["by"], "status": "approved", "kept": len(kept),
+                           "struck": len(struck), "approved_at": _now().isoformat()},
+    })
+    deal = await _get_or_404(deal_id)
+    await _compose_and_publish(
+        deal, config, versions=[], text_inputs=[context] if context else [],
+        composed_from={"origin": "match", "approved_by": user["_id"], "struck": len(struck)},
+    )
+    await _notify([p["user_id"] for p in deal.get("parties", [])], exclude=user["_id"],
+                  ntype="deal_created", data={"deal_id": deal_id})
+    return await _deal_view(deal_id, user, config)
 
 
 def _principal_party(user_id: str, participant_type: str) -> dict[str, Any]:
@@ -390,6 +500,17 @@ async def _deal_view(deal_id: str, user: dict[str, Any], config: MarketplaceConf
             view["current_milestone"] = None
             view["access"] = "pending_audience_consent"
         view["versions"] = []
+    view["synthetic"] = await _synthetic_parties(deal)
+    view["stage_label"] = config.story_progression.stage_label(
+        deal.get("disclosure_level", _disclosure_levels(config)[0]))
+    # Once identities are revealed, what each side is called; nothing before.
+    if deal.get("disclosure_level", _disclosure_levels(config)[0]) != _disclosure_levels(config)[0]:
+        view["party_labels"] = await _party_labels(deal, config)
+    review = deal.get("opening_review") or {}
+    if review.get("status") == "pending":
+        view["context"] = ""
+        view["opening_review"] = (review if review.get("by") == user["_id"]
+                                  else {"status": "pending", "by": review.get("by")})
     return view
 
 
@@ -588,7 +709,7 @@ async def consent(deal_id: str, user: dict[str, Any], req: Any, config: Marketpl
             deal = await repo.update_deal(deal_id, {"disclosure_level": target}) or deal
             await _compose_and_publish(
                 deal, config, versions=versions,
-                text_inputs=[f"Disclosure advanced to '{target}'."],
+                text_inputs=[config.story_progression.agreed_text(target)],
                 composed_from={"disclosure_advance": target},
             )
             await _notify(story.active_party_ids(deal), exclude=None, ntype="deal_disclosure_advanced",
@@ -821,6 +942,12 @@ async def demo_agree(deal_id: str, caller: dict[str, Any], config: MarketplaceCo
     deal = await _get_or_404(deal_id)
     caller_id = caller["_id"]
 
+    # 0) An opening story held for the other side's approval: approve it as written.
+    review = deal.get("opening_review") or {}
+    if review.get("status") == "pending" and review.get("by") != caller_id:
+        await approve_opening(deal_id, {"_id": review["by"]}, [], config)
+        deal = await _get_or_404(deal_id)
+
     def _principals(d: dict[str, Any]) -> list[dict[str, Any]]:
         return [{"_id": p["user_id"], "participant_type": p.get("participant_type")}
                 for p in story.active_parties(d, role="principal")]
@@ -833,7 +960,7 @@ async def demo_agree(deal_id: str, caller: dict[str, Any], config: MarketplaceCo
 
     # 1) Mirror disclosure-advance consents the human already started.
     consents = await repo.list_consents_for_deal(deal_id)
-    adv_targets = {c.get("target") for c in consents if c.get("scope") == "disclosure_advance" and c.get("target")}
+    adv_targets = {str(c["target"]) for c in consents if c.get("scope") == "disclosure_advance" and c.get("target")}
     for target in sorted(adv_targets):
         for p in _principals(deal):
             already = any(c.get("scope") == "disclosure_advance" and c.get("target") == target
@@ -907,9 +1034,13 @@ async def set_facilitator(deal_id: str, user: dict[str, Any], req: Any, config: 
 
 # ── reopen / revive / handoff / cancel ───────────────────────────────────────────
 async def reopen(deal_id: str, user: dict[str, Any], matter: str | None, config: MarketplaceConfig) -> dict[str, Any]:
+    """Flag a settled matter for revision: a new version, never a rewrite. Allowed after
+    handoff too (the Deal Brief tells the parties to reopen from the deal page); the deal
+    goes back to active. Only closed and cancelled deals are beyond reopening."""
     deal = await _get_or_404(deal_id)
     _assert_principal(deal, user["_id"])
-    _assert_not_terminal(deal)
+    if deal.get("status") in TERMINAL_DEAL_STATES - {"handoff"}:
+        raise ConflictError(f"Deal is {deal['status']} and can no longer be modified")
     versions, _ = await _recompute_versions(deal, config)
     milestone = _latest_milestone(versions)
     if not milestone:
@@ -919,8 +1050,10 @@ async def reopen(deal_id: str, user: dict[str, Any], matter: str | None, config:
         text_inputs=[f"Reopened: {matter}" if matter else "A settled matter was reopened."],
         composed_from={"reopen_of": str(milestone["_id"]), "matter": matter},
     )
-    if deal.get("status") == "brief_ready":
+    if deal.get("status") in ("brief_ready", "handoff"):
         await repo.update_deal(deal_id, {"status": "active"})
+    await _notify(story.active_party_ids(deal), exclude=user["_id"], ntype="deal_reopened",
+                  data={"deal_id": deal_id, "matter": matter or ""})
     return await _deal_view(deal_id, user, config)
 
 
@@ -945,6 +1078,8 @@ async def handoff(deal_id: str, user: dict[str, Any], config: MarketplaceConfig)
     if deal.get("status") != "brief_ready":
         raise ConflictError("The final Deal Brief must be reached before handoff")
     await repo.update_deal(deal_id, {"status": "handoff"})
+    await _notify(story.active_party_ids(deal), exclude=user["_id"], ntype="deal_handoff",
+                  data={"deal_id": deal_id})
     return await _deal_view(deal_id, user, config)
 
 
@@ -954,6 +1089,8 @@ async def cancel(deal_id: str, user: dict[str, Any], config: MarketplaceConfig) 
     if deal.get("status") in TERMINAL_DEAL_STATES:
         raise ConflictError(f"Deal is already {deal['status']}")
     await repo.update_deal(deal_id, {"status": "cancelled"})
+    await _notify(story.active_party_ids(deal), exclude=user["_id"], ntype="deal_cancelled",
+                  data={"deal_id": deal_id})
     return await _deal_view(deal_id, user, config)
 
 
@@ -1061,7 +1198,10 @@ async def _finalize_brief(deal: dict[str, Any], version: dict[str, Any], config:
         if v.get("state") == story.MILESTONE
     ]
     citations, ref_block = await _retrieve_domain_context(version.get("narrative", ""), deal.get("vertical"))
-    markdown = composer.render_brief_markdown(deal, version, ref_block, provenance)
+    markdown = composer.render_brief_markdown(
+        await _labelled(deal, config), version, ref_block, provenance,
+        stage_labels={lv: config.story_progression.stage_label(lv) for lv in _disclosure_levels(config)},
+    )
     brief = {"markdown": markdown, "citations": citations, "generated_at": _now().isoformat()}
     await repo.set_version_state(str(version["_id"]), story.MILESTONE, {"is_final": True, "brief": brief})
     await repo.update_deal(str(deal["_id"]), {"status": "brief_ready"})
@@ -1076,7 +1216,59 @@ async def get_brief(deal_id: str, user: dict[str, Any], config: MarketplaceConfi
     final = next((v for v in versions if v.get("is_final")), None)
     if not final or not final.get("brief"):
         raise NotFoundError("No final Deal Brief has been reached yet")
-    return final["brief"]
+    brief = dict(final["brief"])
+    if await _synthetic_parties(deal):
+        brief["markdown"] = SYNTHETIC_STAMP + "\n\n" + (brief.get("markdown") or "")
+        brief["synthetic"] = True
+    return brief
+
+
+# Every brief a reader gets passes through get_brief, so the mark is stamped here and no
+# caller can skip it: synthetic content shown anywhere must say so to the person viewing it.
+SYNTHETIC_STAMP = (
+    "> **SYNTHETIC.** The parties in this brief are synthetic, generated for a demo. "
+    "Nothing in it concerns a real person or business, and it is not a record of a real deal."
+)
+
+
+async def _party_labels(deal: dict[str, Any], config: MarketplaceConfig) -> dict[str, str]:
+    """What each principal is called once identities are revealed (profiles/labels.py)."""
+    from app.modules.profiles.labels import party_label
+    from app.modules.profiles.repository import get_profile_by_user
+
+    out: dict[str, str] = {}
+    for p in deal.get("parties", []):
+        prof = await get_profile_by_user(p.get("user_id"))
+        if prof:
+            out[p["user_id"]] = party_label(config, {**prof, "participant_type": p.get("participant_type")})
+    return out
+
+
+async def _labelled(deal: dict[str, Any], config: MarketplaceConfig) -> dict[str, Any]:
+    """The deal with each party's ``type_label`` (this market's word for its type) and,
+    past the anonymous stage only, its ``display_name``."""
+    from app.modules.profiles.labels import type_name
+
+    first = _disclosure_levels(config)[0]
+    names = await _party_labels(deal, config) if deal.get("disclosure_level", first) != first else {}
+    parties = []
+    for p in deal.get("parties", []):
+        q = {**p, "type_label": type_name(config, p.get("participant_type") or "")}
+        if p.get("user_id") in names:
+            q["display_name"] = names[p["user_id"]]
+        parties.append(q)
+    return {**deal, "parties": parties}
+
+
+async def _synthetic_parties(deal: dict[str, Any]) -> bool:
+    """True if any party of the deal is a synthetic profile."""
+    from app.modules.profiles.repository import get_profile_by_user
+
+    for p in deal.get("parties", []):
+        prof = await get_profile_by_user(p.get("user_id"))
+        if prof and prof.get("is_synthetic"):
+            return True
+    return False
 
 
 # ── infra ────────────────────────────────────────────────────────────────────────

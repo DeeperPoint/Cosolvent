@@ -25,6 +25,7 @@ All endpoints return JSON. Authentication is via a `session_token` HTTP-only coo
 | POST | `/auth/logout` | Required | Invalidate session, clear cookie |
 | GET | `/auth/verify` | Required | Return current user info |
 | POST | `/auth/bootstrap` | None | Create first admin. Body: `{email, password}`. Fails if admin exists. |
+| POST | `/auth/claim` | None | Claim an account staff built with you (assisted profile): set your password with the one-time code and log in. Body: `{email, code, password}`. Throttled like login; refused in a demo |
 
 **Responses:** signup/login/bootstrap return `{user_id, email, participant_type, role, has_onboarded, access_token}` and set the `session_token` cookie. `access_token` is the same credential as the cookie and is **null unless the request carried `X-Auth-Mode: bearer`** (GAP-1) — same-origin browser clients rely on the cookie and never receive it.
 
@@ -48,6 +49,12 @@ All endpoints return JSON. Authentication is via a `session_token` HTTP-only coo
 | POST | `/profiles/{type_slug}/{profile_id}/ai-generate` | Required | AI-generate profile content |
 | POST | `/profiles/{type_slug}/{profile_id}/ai-approve` | Admin | Approve AI-generated profile |
 | POST | `/profiles/{type_slug}/{profile_id}/ai-reject` | Admin | Reject AI-generated profile |
+| GET | `/profiles/{type_slug}/me/privacy` | Required | Your hiding settings, with what your type may do (`can_hide`, `can_hide_from_browse`, `hide_from_types`) and a label for each profile you hid from (config `privacy.hiding`) |
+| PUT | `/profiles/{type_slug}/me/privacy` | Required | Change them. Body: `{hidden_from_browse?, hide?, unhide?}` (profile ids) |
+| POST | `/profiles/{type_slug}/{profile_id}/interest` | Required | Tell the profile's owner you're interested, without being named (config `privacy.interest`). Once per profile |
+| GET | `/profiles/{type_slug}/{profile_id}/interest` | Required | `{sent, hidden}` for you and this profile |
+
+A profile hidden from you by name reads as `404`, the same as a missing one.
 
 **Visibility tiers:** Anonymous users see `public` fields only. Authenticated users see `public` + `protected`. Profile owners and admins see all fields including `private`.
 
@@ -72,7 +79,8 @@ When project artifacts are generated, additive role-specific aliases are exposed
 | Method | Path | Auth | Description |
 |--------|------|------|-------------|
 | POST | `/files/upload` | Required | Upload file. Form: `file`, `privacy` (public/protected/private), `category`, `profile_id` |
-| GET | `/files/{file_id}` | Required | Download file (checks visibility) |
+| GET | `/files/{file_id}` | Required | Download file (checks visibility; a media kind follows its `shown` rule) |
+| GET | `/files/media/{profile_id}` | Required | A profile's photos and files as far as you may see them: `{avatar, gallery, documents, locked}` (config `media`). `locked` lists the kinds held back by their rule, whether or not anything is behind them |
 | DELETE | `/files/{file_id}` | Required | Delete file (owner only) |
 
 ---
@@ -119,6 +127,8 @@ WebSocket message types: `"message"`, `"ping"`. Server broadcasts to all connect
 
 Search combines keyword matching with vector similarity (when AI features are enabled). Results are visibility-filtered based on the caller's auth status.
 
+With `discovery.plain_query.enabled`, a type search reads the words into exact conditions on fields you may see ("barley in Canada, 500+ tonnes"); the response then adds `understood` (how the words were read) and `leftover` (words used only for ranking). Profiles that hid from browse and search, or from you by name, are left out.
+
 ---
 
 ## Notifications (`/api/notifications`)
@@ -157,14 +167,19 @@ All admin endpoints require the `admin` role.
 |--------|------|-------------|
 | GET | `/admin/dashboard` | Aggregate stats (users, profiles, conversations, messages, pending apps) |
 | GET | `/admin/config` | Current marketplace config summary |
+| GET | `/admin/ai-profiles/pending` | Generated AI profile summaries awaiting approval, across every participant type |
+| POST | `/admin/assisted-profiles` | Build a profile with a participant present. Body: `{participant_type, fields, consent, email?}`; `consent` must be true. Production: creates the account and returns a one-time `claim_code` (valid 14 days, single use). Demo: saves a synthetic practice profile, no account |
+| POST | `/admin/demo/reset` | Clear deals, conversations, messages, notifications and ratings after a showing (users and profiles are kept). Demo deployments only; `403` when `DEMO_MODE=off` |
 
 ### User Management
 
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/admin/users` | List users. Query: `skip`, `limit` |
+| GET | `/admin/users-search` | Filtered, paginated users, each with a profile summary (`id, status, participant_type, is_synthetic, assisted`). Query: `q` (part of the email), `role`, `participant_type`, `status` (`active`/`deactivated`), `synthetic`, `skip`, `limit`. Returns `{users, total, skip, limit}` |
 | GET | `/admin/users/{user_id}` | Get user details |
-| PUT | `/admin/users/{user_id}/role` | Change role. Body: `{role: "user"|"admin"}` |
+| PUT | `/admin/users/{user_id}/role` | Change role. Body: `{role: "user"|"admin"}`. `403` when the config sets `admin.allow_role_changes: false` |
+| POST | `/admin/users/{user_id}/claim-code` | A fresh one-time claim code for an assisted account not yet claimed (the old one stops working). Production only |
 | POST | `/admin/users/{user_id}/deactivate` | Deactivate account |
 | POST | `/admin/users/{user_id}/activate` | Reactivate account |
 
@@ -211,6 +226,17 @@ All admin endpoints require the `admin` role.
 | GET | `/admin/faqs/{faq_id}` | Get FAQ |
 | PUT | `/admin/faqs/{faq_id}` | Update FAQ. Body: `{question?, answer?, category?, sort_order?, is_active?}` |
 | DELETE | `/admin/faqs/{faq_id}` | Delete FAQ |
+
+---
+
+## Showcase (`/api/showcase`)
+
+Public reads of the precomputed showcase, plus the guided walk (config `showcase.guided_walk`).
+
+| Method | Path | Auth | Description |
+|--------|------|------|-------------|
+| GET | `/showcase/guided-walk` | None | The fixed pair the guided demo walks through: `{pair: {searcher, target, score, gate, route}}`, or `pair: null` while no confirmed route lets a pair through. Cached ten minutes |
+| POST | `/showcase/guided-walk/slip` | None | "Time passes": the target's date window moves by the configured days and the pair is re-scored, before and after. `?undo=true` puts it back. Demo deployments only |
 
 ---
 

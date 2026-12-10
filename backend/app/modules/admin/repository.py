@@ -19,7 +19,7 @@ async def get_dashboard_stats() -> dict[str, Any]:
 
     # Per-type counts
     type_counts: dict[str, int] = {}
-    pipeline = [
+    pipeline: list[dict[str, Any]] = [
         {"$match": {"status": "active"}},
         {"$group": {"_id": "$participant_type", "count": {"$sum": 1}}},
     ]
@@ -37,9 +37,19 @@ async def get_dashboard_stats() -> dict[str, Any]:
     }
 
 
+# Never sent to the admin console: credentials, and the hash of a pending claim code.
+_HIDDEN_USER_FIELDS = {"password_hash": 0, "claim_code_hash": 0}
+
+
+async def find_users(query: dict[str, Any]) -> list[dict]:
+    """Every user matching an equality query, newest first (credentials hidden)."""
+    cursor = get_collection("users").find(query, _HIDDEN_USER_FIELDS).sort("created_at", -1)
+    return await cursor.to_list(length=None)
+
+
 async def list_users(skip: int = 0, limit: int = 50) -> list[dict]:
     cursor = get_collection("users").find(
-        {}, {"password_hash": 0}
+        {}, _HIDDEN_USER_FIELDS
     ).skip(skip).limit(limit).sort("created_at", -1)
     return await cursor.to_list(length=limit)
 
@@ -48,7 +58,7 @@ async def list_users(skip: int = 0, limit: int = 50) -> list[dict]:
 
 async def get_user(user_id: str) -> dict | None:
     return await get_collection("users").find_one(
-        {"_id": user_id}, {"password_hash": 0}
+        {"_id": user_id}, _HIDDEN_USER_FIELDS
     )
 
 
@@ -56,7 +66,7 @@ async def update_user_role(user_id: str, role: str) -> dict | None:
     return await get_collection("users").find_one_and_update(
         {"_id": user_id},
         {"$set": {"role": role, "updated_at": datetime.now(timezone.utc)}},
-        projection={"password_hash": 0},
+        projection=_HIDDEN_USER_FIELDS,
         return_document=True,
     )
 
@@ -65,7 +75,7 @@ async def deactivate_user(user_id: str) -> dict | None:
     return await get_collection("users").find_one_and_update(
         {"_id": user_id},
         {"$set": {"is_active": False, "updated_at": datetime.now(timezone.utc)}},
-        projection={"password_hash": 0},
+        projection=_HIDDEN_USER_FIELDS,
         return_document=True,
     )
 
@@ -74,7 +84,7 @@ async def activate_user(user_id: str) -> dict | None:
     return await get_collection("users").find_one_and_update(
         {"_id": user_id},
         {"$set": {"is_active": True, "updated_at": datetime.now(timezone.utc)}},
-        projection={"password_hash": 0},
+        projection=_HIDDEN_USER_FIELDS,
         return_document=True,
     )
 

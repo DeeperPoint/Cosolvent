@@ -29,6 +29,56 @@ async def list_users(skip: int = 0, limit: int = 50) -> list[dict]:
     return [_serialize(u) for u in users]
 
 
+async def search_users(
+    *,
+    q: str = "",
+    role: str | None = None,
+    participant_type: str | None = None,
+    status: str | None = None,
+    synthetic: bool | None = None,
+    skip: int = 0,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Filtered, paginated user list for the admin console, each user with a summary of
+    their profile (id, status, type, synthetic, built-with-help). ``q`` matches part of the
+    email; the other filters are exact. ``total`` counts every match, not just this page."""
+    from app.core.database import get_collection
+
+    users = await repo.find_users({"participant_type": participant_type} if participant_type else {})
+    synthetic_owners: set[str] | None = None
+    if synthetic is not None:
+        rows = await get_collection("profiles").find({"is_synthetic": True}, {"user_id": 1}).to_list(length=None)
+        synthetic_owners = {str(r.get("user_id")) for r in rows}
+
+    needle = q.strip().lower()
+    matched = []
+    for u in users:
+        if needle and needle not in str(u.get("email", "")).lower():
+            continue
+        if role and u.get("role", "user") != role:
+            continue
+        active = u.get("is_active") is not False
+        if (status == "active" and not active) or (status == "deactivated" and active):
+            continue
+        if synthetic_owners is not None and (str(u["_id"]) in synthetic_owners) != synthetic:
+            continue
+        matched.append(u)
+
+    page = []
+    for u in matched[skip:skip + limit]:
+        profile = await profiles_repo.get_profile_by_user(str(u["_id"]))
+        item = _serialize(u)
+        item["profile"] = {
+            "id": str(profile["_id"]),
+            "status": profile.get("status"),
+            "participant_type": profile.get("participant_type"),
+            "is_synthetic": bool(profile.get("is_synthetic")),
+            "assisted": bool(profile.get("assisted_by")),
+        } if profile else None
+        page.append(item)
+    return {"users": page, "total": len(matched), "skip": skip, "limit": limit}
+
+
 # ── Applications ─────────────────────────────────────────────────────────
 
 async def list_applications(status: str | None = None) -> list[dict]:

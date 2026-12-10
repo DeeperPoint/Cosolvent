@@ -25,6 +25,7 @@ from tests.e2e.helpers import (
 ADMIN_EMAIL = "admin@example.com"
 ADMIN_PASSWORD = "ChangeMe123!"
 USER_PASSWORD = "UserPass123!"
+EXAMPLE_CONFIG = Path(__file__).resolve().parents[3] / "marketplace.example.yaml"
 
 
 @pytest.mark.e2e
@@ -35,7 +36,7 @@ async def test_local_full_stack_flow():
     ws_base = http_to_ws(base_url)
 
     validate = subprocess.run(
-        [sys.executable, "-m", "cli", "validate", str(Path("marketplace.example.yaml"))],
+        [sys.executable, "-m", "cli", "validate", str(EXAMPLE_CONFIG)],
         capture_output=True,
         text=True,
         check=False,
@@ -138,15 +139,21 @@ async def test_local_full_stack_flow():
             assert ws_invalid.close_code == 4001
 
         async with websockets.connect(ws_url) as ws_closed_conversation:
-            await ws_closed_conversation.send(json.dumps({"type": "auth", "token": buyer_auth["session_token"]}))
+            await ws_closed_conversation.send(
+                json.dumps({"type": "auth", "token": buyer_auth["session_token"]})
+            )
             connected_msg = json.loads(await ws_closed_conversation.recv())
             assert connected_msg["type"] == "connected"
 
             close_conv = await producer.post(f"/api/conversations/{conv_id}/close")
             close_conv.raise_for_status()
+            closed_event = json.loads(await ws_closed_conversation.recv())
+            assert closed_event["type"] == "conversation_closed"
 
             await ws_closed_conversation.send(
-                json.dumps({"type": "message", "content": "should not persist", "content_type": "text"})
+                json.dumps(
+                    {"type": "message", "content": "should not persist", "content_type": "text"}
+                )
             )
             with pytest.raises(ConnectionClosed):
                 await ws_closed_conversation.recv()
@@ -156,7 +163,9 @@ async def test_local_full_stack_flow():
         deactivated.raise_for_status()
 
         async with websockets.connect(ws_url) as ws_deactivated:
-            await ws_deactivated.send(json.dumps({"type": "auth", "token": buyer_auth["session_token"]}))
+            await ws_deactivated.send(
+                json.dumps({"type": "auth", "token": buyer_auth["session_token"]})
+            )
             with pytest.raises(ConnectionClosed):
                 await ws_deactivated.recv()
             assert ws_deactivated.close_code == 4003

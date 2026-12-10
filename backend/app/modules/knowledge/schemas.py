@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class AskRequest(BaseModel):
@@ -48,10 +48,22 @@ class GapSignalList(BaseModel):
 # ── Escape hatches (GAP-14 conditional gates) ─────────────────────────────────
 
 class EscapeHatchCondition(BaseModel):
-    """Alternative-compliance predicate — same shape/semantics as a HardGate."""
-    field: str
-    op: str = Field(default="equals", pattern="^(equals|in|gte|lte|present)$")
+    """Alternative-compliance predicate — same shape/semantics as a HardGate, plus
+    two-sided forms: ``all`` (every sub-condition must pass), ``side="searcher"``
+    (read ``field`` from the searching profile) and ``value_field`` (compare against
+    the searcher's value of that field). See matching._condition_passes."""
+    field: str | None = None
+    op: str = Field(default="equals", pattern="^(equals|in|gte|lte|present|covers)$")
     value: object | None = None
+    side: str = Field(default="candidate", pattern="^(candidate|searcher)$")
+    value_field: str | None = None
+    all: list[EscapeHatchCondition] | None = None
+
+    @model_validator(mode="after")
+    def _field_or_all(self) -> EscapeHatchCondition:
+        if not self.all and not self.field:
+            raise ValueError("an escape-hatch condition needs `field` or a non-empty `all`")
+        return self
 
 
 class EscapeHatchCreate(BaseModel):
@@ -72,6 +84,20 @@ class EscapeHatchCreate(BaseModel):
     # provision valid under one edition may not survive the next.
     edition: str | None = None
     evidence_status: str = Field(default="unconfirmed", pattern="^(confirmed|unconfirmed|refuted)$")
+    # What the route still requires of the two sides once it lets a pair through (e.g.
+    # "file the equivalence certificate"). Carried onto the deal and listed in its brief.
+    requires: list[str] | None = None
+
+
+class EscapeHatchEvidenceUpdate(BaseModel):
+    evidence_status: str = Field(pattern="^(confirmed|unconfirmed|refuted)$")
+    granting_authority: str | None = None
+
+
+class EscapeHatchPreview(BaseModel):
+    """A route not yet saved: how many blocked candidates would it unlock?"""
+    gate_name: str
+    condition: EscapeHatchCondition
 
 
 class EscapeHatch(BaseModel):

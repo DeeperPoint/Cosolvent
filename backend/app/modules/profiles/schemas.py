@@ -51,3 +51,11 @@ class AIProfileActionResponse(BaseModel):
     ai_profile_draft: str | None = None
     ai_profile_status: str = "none"
     ai_profile_updated_at: str | None = None
+
+
+class PrivacyUpdate(BaseModel):
+    """Change your own hiding settings; leave a field out to keep it."""
+
+    hidden_from_browse: bool | None = None
+    hide: str | None = None
+    unhide: str | None = None

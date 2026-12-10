@@ -52,6 +52,26 @@ async def upload_file(
     )
 
 
+@router.get("/media/{profile_id}")
+async def profile_media(
+    profile_id: str = Path(...),
+    user: dict = Depends(get_current_user),
+    config: MarketplaceConfig = Depends(get_config),
+):
+    """A profile's picture, photos and files, as far as this viewer may see them (config
+    ``media``; files/media.py). A profile the viewer can't see reads as not found."""
+    from app.modules.files.media import media_for_owner
+    from app.modules.profiles import repository as profiles_repo
+    from app.modules.profiles import service as profiles_service
+
+    profile = await profiles_repo.get_profile_by_id(profile_id)
+    if not profile:
+        raise HTTPException(404, "Profile not found")
+    # Same checks as opening the profile page: inactive, hidden-from-you and so on.
+    await profiles_service.get_profile(profile_id, profile["participant_type"], config, user)
+    return await media_for_owner(config, str(profile["user_id"]), profile["participant_type"], user)
+
+
 @router.get("/{file_id}")
 async def get_file(file_id: str = Path(...), user: dict = Depends(get_current_user)):
     return await service.get_file(file_id, user)

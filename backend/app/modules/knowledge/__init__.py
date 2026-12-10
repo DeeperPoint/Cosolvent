@@ -17,6 +17,7 @@ from .service import (
     maybe_record_query_gap,
     record_gap_signal,
     search_reference_library,
+    set_escape_hatch_evidence,
     set_escape_hatch_status,
     set_gap_status,
 )
@@ -31,6 +32,7 @@ __all__ = [
     "maybe_record_query_gap",
     "record_gap_signal",
     "search_reference_library",
+    "set_escape_hatch_evidence",
     "set_escape_hatch_status",
     "set_gap_status",
 ]

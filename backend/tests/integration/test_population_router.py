@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from app.core import marketplace_config
 from app.core.config import settings
 from app.core.database import close_db, connect_db, get_collection
 from app.core.dependencies import require_admin
@@ -23,6 +24,9 @@ from app.main import create_app
 from tests.e2e.helpers import require_mode
 
 POPULATION_FILE = Path(__file__).parent.parent / "fixtures" / "clientsynth_population.json"
+# The population is grain producers; pin the market rather than read whatever
+# marketplace.yaml the checkout holds.
+MARKET_CONFIG = Path(__file__).parent.parent / "test_config" / "agriculture.yaml"
 SECRET = "e2e-shared-secret"
 
 
@@ -37,7 +41,9 @@ async def _purge(records: list[dict]) -> None:
 
 
 @pytest.fixture
-def app():
+def app(monkeypatch):
+    monkeypatch.setattr(settings, "marketplace_config_path", str(MARKET_CONFIG))
+    monkeypatch.setattr(marketplace_config, "_config", None)
     application = create_app()
     # The routes are admin-only; auth itself is covered by the auth suite.
     application.dependency_overrides[require_admin] = lambda: {"_id": "admin", "role": "admin"}
@@ -51,6 +57,8 @@ async def test_population_router_enforces_the_boundary(app, monkeypatch):
     # The router resolves the secret from settings, which is instantiated at
     # import time — setting the environment variable here would be too late.
     monkeypatch.setattr(settings, "synthetic_watermark_secret", SECRET)
+    # A demo deployment loads only watermarked (demo) populations.
+    monkeypatch.setattr(settings, "demo_mode", "full")
 
     records = _records()
     await connect_db()
@@ -82,12 +90,22 @@ async def test_population_router_enforces_the_boundary(app, monkeypatch):
             assert res.json()["loaded"] == 0
             assert res.json()["updated"] == len(records)
 
-            # Production refuses synthetic data — the clean cutover.
+            # A demo deployment refuses a production load outright.
             res = await client.post(
                 "/api/admin/population/import",
                 json={"records": records, "mode": "production", "index": False},
             )
+            assert res.status_code == 403
+
+            # Production refuses synthetic data — the clean cutover.
+            monkeypatch.setattr(settings, "demo_mode", "off")
+            res = await client.post(
+                "/api/admin/population/import",
+                json={"records": records, "mode": "production", "index": False},
+            )
+            assert res.status_code == 200
             assert res.json()["rejected_watermark"] == len(records)
+            monkeypatch.setattr(settings, "demo_mode", "full")
 
             # Demo requires the watermark.
             stripped = [{k: v for k, v in r.items() if k != "_watermark"} for r in records]

@@ -77,6 +77,28 @@ POST /api/admin/users/{user_id}/activate
 
 Deactivated users receive a `403 Account deactivated` response on any authenticated request. This check uses `is False` (strict), so existing users without the `is_active` field are unaffected — no data migration required.
 
+### Assisted Profiles
+
+For participants who can't, or would rather not, onboard alone: build the profile with
+them present, using the same fields they would fill in.
+
+```bash
+curl -X POST http://localhost:18000/api/admin/assisted-profiles \
+  -b cookies.txt -H "Content-Type: application/json" \
+  -d '{"participant_type": "producer", "fields": {...}, "consent": true, "email": "them@example.com"}'
+```
+
+- `consent: true` confirms the participant agreed to what is shared, and with whom; it is required.
+- The profile goes live at once and records who helped build it (`assisted_by`).
+- In production the response carries a one-time `claim_code`. Give it to the participant;
+  they set their own password at `POST /api/auth/claim` with `{email, code, password}`.
+  You never learn their password. The code lasts 14 days, works once, and is voided after
+  5 wrong tries. If it expires, is voided or is lost, issue a fresh one (the old one stops
+  working) with `POST /api/admin/users/{user_id}/claim-code`. An account that has already
+  been claimed gets no new code.
+- In a demo no real person may be entered, so it is saved as a synthetic practice profile
+  and no claim code is issued.
+
 ## Application Management
 
 ### List Applications

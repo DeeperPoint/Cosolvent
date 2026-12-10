@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Cookie, Depends, Header, Request, Response
 
-from app.core.config import settings
+from app.core.demo_policy import is_demo, refuse_real_accounts
 from app.core.dependencies import (
     extract_bearer_token,
     get_config,
@@ -26,6 +26,7 @@ from app.modules.auth.schemas import (
     ApiKeyResponse,
     AuthResponse,
     BootstrapRequest,
+    ClaimRequest,
     DemoPersonaRequest,
     DemoPersonaResponse,
     LoginRequest,
@@ -71,6 +72,7 @@ async def signup(
     response: Response,
     config: MarketplaceConfig = Depends(get_config),
 ):
+    refuse_real_accounts()
     if not public_signup_allowed(config):
         raise ForbiddenError("Public signup is disabled")
     result = await service.signup(body.email, body.password, body.participant_type, config)
@@ -137,6 +139,31 @@ async def bootstrap(body: BootstrapRequest, request: Request, response: Response
     return _public_auth_response(result, request)
 
 
+@router.post("/claim", response_model=AuthResponse)
+async def claim(body: ClaimRequest, request: Request, response: Response):
+    """A participant whose profile staff built with them sets their own password with the
+    one-time code (``admin/assisted.py``), and is logged in. There are no real accounts to
+    claim in a demo. Throttled like login: the code is a credential."""
+    from app.modules.admin.assisted import claim_account
+
+    refuse_real_accounts()
+    retry_after = await rate_limit.check_login_attempt(audit.client_ip(request), body.email)
+    if retry_after is not None:
+        await audit.record(audit.LOGIN_THROTTLED, email=body.email, request=request)
+        raise TooManyRequestsError("Too many attempts. Try again later.", retry_after=retry_after)
+    try:
+        user = await claim_account(body.email, body.code, body.password)
+    except AppError:
+        await audit.record(audit.LOGIN_FAILED, email=body.email, request=request, detail={"via": "claim"})
+        raise
+    token = await service.repo.create_session(str(user["_id"]))
+    result = service._auth_response(user, token)
+    set_session_cookie(response, result["session_token"])
+    await audit.record(audit.LOGIN_SUCCEEDED, user_id=str(user["_id"]), email=body.email,
+                       request=request, detail={"via": "claim"})
+    return _public_auth_response(result, request)
+
+
 @router.post("/demo-persona", response_model=DemoPersonaResponse)
 async def demo_persona(
     body: DemoPersonaRequest,
@@ -146,9 +173,9 @@ async def demo_persona(
 ):
     """Log in as a random synthetic participant of the requested type — never
     available outside demo mode (see assign_demo_persona's docstring for why)."""
-    if settings.demo_mode == "off":
+    if not is_demo():
         raise ForbiddenError("Persona assignment is only available in demo mode")
-    result = await service.assign_demo_persona(body.participant_type, config)
+    result = await service.assign_demo_persona(body.participant_type, config, body.profile_id)
     set_session_cookie(response, result["session_token"])
     return _public_auth_response(result, request)
 

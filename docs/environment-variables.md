@@ -13,6 +13,7 @@ All settings are loaded from `.env` via `app/core/config.py`.
 | `POSTGRES_USER` | `postgres` | If `POSTGRES_DSN` absent | DB user |
 | `POSTGRES_PASSWORD` | `postgres` | If `POSTGRES_DSN` absent | DB password |
 | `REDIS_URL` | `redis://localhost:6379` | Yes | Redis connection string |
+| `DEMO_MODE` | `off` | No | `off` = production: real people only, synthetic populations refused. `showcase`, `live` or `full` = demo: synthetic people only, so sign-up, anonymous applications, participant uploads and own-words AI intake are refused and only `mode=demo` populations load. Any other value fails at startup. See `app/core/demo_policy.py` |
 | `SESSION_SECRET` | `change-me` | Yes | Secret for session token generation (change in production) |
 | `SESSION_TTL_HOURS` | `72` | No | Session expiry in hours |
 | `SESSION_COOKIE_SECURE` | `true` | No | Adds the `Secure` cookie flag. Only disable for plain-http local dev (127.0.0.1, LAN IPs) |

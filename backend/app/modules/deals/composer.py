@@ -16,15 +16,21 @@ from typing import Any
 logger = logging.getLogger("cosolvent.deals.composer")
 
 
+def _type_word(party: dict[str, Any]) -> str:
+    """The party's type in this market's words: ``type_label`` (set by the deals service
+    from the participant type's name), else the slug made readable."""
+    return str(party.get("type_label") or party.get("participant_type") or party.get("role")
+               or "party").replace("_", " ")
+
+
 def _party_descriptor(party: dict[str, Any], disclosure_level: str) -> str:
     """How a party is referred to at a given disclosure level."""
-    role = party.get("role", "party")
-    ptype = party.get("participant_type") or role
+    ptype = _type_word(party)
     if disclosure_level == "anonymous":
         # Capability, not identity (GAP-6 anonymous-presentation rule).
-        return f"a {ptype.replace('_', ' ')}"
-    name = party.get("display_name") or party.get("participant_type") or party.get("user_id")
-    return f"{name} ({ptype.replace('_', ' ')})"
+        return f"a {ptype}"
+    name = party.get("display_name")
+    return f"{name} ({ptype})" if name else f"the {ptype}"
 
 
 def _snapshot_lines(snapshot: dict[str, Any]) -> list[str]:
@@ -36,6 +42,8 @@ def _snapshot_lines(snapshot: dict[str, Any]) -> list[str]:
             unit = f" {entry['unit']}" if entry.get("unit") else ""
         else:
             label, value, unit = key, entry, ""
+        if isinstance(value, (list, tuple)):
+            value = ", ".join(str(v) for v in value)
         if value is None or (isinstance(value, str) and not value.strip()):
             continue
         lines.append(f"- **{label}:** {value}{unit}")
@@ -148,11 +156,34 @@ async def enhance_narrative(base_narrative: str, disclosure_level: str) -> str:
         return base_narrative
 
 
+def _route_lines(route: dict[str, Any] | None) -> list[str]:
+    """The approved route the deal depends on, and what it still requires of the parties."""
+    if not route:
+        return []
+    out = ["## Route", route.get("rationale") or "An approved route lets this pair through."]
+    if route.get("would_have_blocked"):
+        rule = route.get("rule") or f"the {str(route.get('gate') or 'matching').replace('_', ' ')} rule"
+        out += ["", f"Without it, {rule} would have stopped this pair."]
+    if route.get("granting_authority"):
+        edition = f" ({route['edition']})" if route.get("edition") else ""
+        out += ["", f"Authority: {route['granting_authority']}{edition}"]
+    if route.get("requires"):
+        out += ["", "**Still to do:**", *[f"- ☐ {r}" for r in route["requires"]]]
+    return out + [""]
+
+
+def _readable_date(value: Any) -> str:
+    if hasattr(value, "strftime"):
+        return f"{value.day} {value:%B %Y}"
+    return str(value or "n/a")[:10]
+
+
 def render_brief_markdown(
     deal: dict[str, Any],
     version: dict[str, Any],
     ref_block: str,
     provenance: list[dict[str, Any]],
+    stage_labels: dict[str, str] | None = None,
 ) -> str:
     """Render the final milestone as the Deal Brief document (GAP-5).
 
@@ -161,11 +192,11 @@ def render_brief_markdown(
     """
     disclosure = version.get("disclosure_level", "deal_context")
     parties = [p for p in deal.get("parties", []) if p.get("status") == "active"]
-    who = "\n".join(f"- {_party_descriptor(p, disclosure)} — role: {p.get('role')}" for p in parties)
+    who = "\n".join(f"- {_party_descriptor(p, disclosure)}" for p in parties)
+    stage_labels = stage_labels or {}
 
     deal_id = str(deal.get("_id") or deal.get("id") or "")
-    created = deal.get("created_at")
-    created_str = created.isoformat() if hasattr(created, "isoformat") else str(created or "n/a")
+    created_str = _readable_date(deal.get("created_at"))
 
     lines = [
         "# Deal Brief",
@@ -184,11 +215,14 @@ def render_brief_markdown(
         "## Parties",
         who or "- (none)",
         "",
+        *_route_lines(deal.get("route")),
         "## Agreed Terms",
     ]
-    snap_lines = _snapshot_lines(version.get("snapshot", {}))
+    # Parties and instrument have their own sections; repeating them as terms is noise.
+    terms = {k: v for k, v in (version.get("snapshot") or {}).items() if k not in ("parties", "instrument")}
+    snap_lines = _snapshot_lines(terms)
     lines.extend(snap_lines or ["- (none recorded)"])
-    lines += ["", "## Instrument", f"- {deal.get('instrument') or 'unspecified'}"]
+    lines += ["", "## Instrument", f"- {(deal.get('instrument') or 'unspecified').replace('_', ' ')}"]
 
     slots = deal.get("facilitator_slots", [])
     lines += ["", "## Facilitators"]
@@ -198,13 +232,20 @@ def render_brief_markdown(
         lines += ["", "## Value Drivers (from the reference library)", ref_block]
 
     lines += ["", "## Provenance"]
-    if provenance:
-        for m in provenance:
-            lines.append(
-                f"- Milestone v{m.get('seq')} ({m.get('disclosure_level')}): "
-                f"acknowledged by {', '.join(m.get('acknowledged_by', [])) or 'n/a'}"
-            )
-    lines.append(f"- Framework scenario: {deal.get('framework_scenario') or 'unspecified'}")
+    everyone = {p.get("user_id") for p in parties}
+    names = {p.get("user_id"): _party_descriptor(p, disclosure) for p in parties}
+    for m in provenance:
+        acked = list(m.get("acknowledged_by", []))
+        if acked and everyone <= set(acked):
+            by = "both sides" if len(everyone) == 2 else "every party"
+        else:
+            by = ", ".join(names.get(a, "a former party") for a in acked) or "nobody yet"
+        level = m.get("disclosure_level") or ""
+        stage = stage_labels.get(level) or level.replace("_", " ")
+        lines.append(f"- Version {m.get('seq')} ({stage}): acknowledged by {by}")
+    scenario = deal.get("framework_scenario")
+    if scenario and scenario != "no_framework":
+        lines.append(f"- Framework: {scenario.replace('_', ' ')}")
 
     lines += [
         "",

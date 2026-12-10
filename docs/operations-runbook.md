@@ -42,6 +42,20 @@ Records whose watermark does not verify are rejected at import.
 | `live` | Writes allowed, sessions ephemeral. Enables persona sign-in. |
 | `full` | Fully stateful, including the acknowledgment lifecycle. |
 
+**Demo or production, never both.** `off` is production: real people only, and a
+`mode=demo` (watermarked) population import is refused. Every other value is a demo
+deployment with synthetic people only: visitors step in as a synthetic persona
+(`POST /api/auth/demo-persona`, optionally with a `profile_id`), and sign-up,
+anonymous applications, participant uploads and own-words AI intake are refused;
+only `mode=demo` populations load. Admins keep their login and uploads in both.
+`GET /api/mode` reports this (`synthetic_only`, `real_accounts`, …) for the frontend's
+banner. `docker-compose.yml` defaults to `off`; set `DEMO_MODE` explicitly for a demo.
+
+**After a showing**, `POST /api/admin/demo/reset` clears the activity the audience left
+behind (deals and their story chain, conversations, messages, notifications, ratings) so
+the next audience starts clean. Users and profiles stay; reload the population to change
+those. It is refused when `DEMO_MODE=off`.
+
 See `environment-variables.md` for the complete list.
 
 ## Running two markets from one checkout
@@ -75,8 +89,14 @@ cd backend && alembic upgrade head
 
 ## Provisioning
 
-`provision-twin` runs six stages — preflight, configure, knowledge, contract,
-population, precompute:
+`provision-twin` runs eight stages — preflight, configure, admin, knowledge, contract,
+population, routes, precompute. `admin` (`--admin-email`, password from
+`$BOOTSTRAP_ADMIN_PASSWORD`) and `routes` (`--routes`, a route JSON file or a directory of
+them) are skipped when not given. Routes load after the population and before the
+showcase, so the cached matches already reflect them. `bootstrap-demo` is the same pipeline
+in demo mode (see HOW-TO-USE.md). A population's `--mode` must match the deployment
+(`DEMO_MODE` other than `off` loads only `demo` populations), or preflight stops the run.
+
 
 ```bash
 python -m cli provision-twin --config ../marketplace.yaml \

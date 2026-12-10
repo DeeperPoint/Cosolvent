@@ -32,6 +32,12 @@ class ParameterContribution(BaseModel):
     unit: str | None = None
 
 
+class ApproveOpeningRequest(BaseModel):
+    """Approval of the opening story by the party it is about: indexes of lines to strike."""
+
+    strike: list[int] = []
+
+
 class RespondRequest(BaseModel):
     """Respond to a specific story version. Exactly three response kinds exist (§5).
 

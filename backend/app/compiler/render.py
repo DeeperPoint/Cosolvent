@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 from pprint import pformat
 from textwrap import dedent
+from typing import Any, TypedDict
 
 from .ir import CompilerIR
 
@@ -326,8 +327,15 @@ def _render_str_enum(class_name: str, values: list[str]) -> str:
     return f"class {class_name}(StrEnum):\n{body}"
 
 
-def _collect_option_enum_defs(ir: CompilerIR) -> tuple[list[dict[str, object]], dict[tuple[str, str], str]]:
-    option_defs: list[dict[str, object]] = []
+class _OptionDef(TypedDict):
+    role_slug: str
+    field_name: str
+    class_name: str
+    values: list[str]
+
+
+def _collect_option_enum_defs(ir: CompilerIR) -> tuple[list[_OptionDef], dict[tuple[str, str], str]]:
+    option_defs: list[_OptionDef] = []
     option_lookup: dict[tuple[str, str], str] = {}
     used_class_names: set[str] = set()
 
@@ -658,7 +666,7 @@ def _render_migration(ir: CompilerIR, migration_revision: str, down_revision: st
 
     for role in ir.roles:
         roles.append({"slug": role.slug, "name": role.name, "role_kind": role.role_kind})
-        permission_row = {"slug": role.slug}
+        permission_row: dict[str, Any] = {"slug": role.slug}
         permission_row.update(role.permissions)
         permissions.append(permission_row)
         onboarding_row = {"slug": role.slug}

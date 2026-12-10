@@ -9,6 +9,13 @@ from app.core.database import get_collection
 
 # ── AI Documents ──────────────────────────────────────────────────────────
 
+
+def _upserted(result: dict[str, Any] | None, collection: str) -> dict[str, Any]:
+    """An upsert always returns the document; anything else is a storage fault."""
+    if result is None:
+        raise RuntimeError(f"upsert into {collection} returned nothing")
+    return result
+
 async def create_document(filename: str, content: str, content_type: str = "text/plain") -> dict[str, Any]:
     doc = {
         "filename": filename,
@@ -58,7 +65,7 @@ async def upsert_prompt(intent: str, template: str) -> dict[str, Any]:
         upsert=True,
         return_document=True,
     )
-    return result
+    return _upserted(result, "ai_prompts")
 
 
 async def list_prompts() -> list[dict]:
@@ -80,7 +87,7 @@ async def upsert_llm_settings(settings: dict) -> dict[str, Any]:
         upsert=True,
         return_document=True,
     )
-    return result
+    return _upserted(result, "ai_llm_settings")
 
 
 # Per-use-case defaults, applied over the global default but under any explicit
@@ -210,7 +217,7 @@ async def get_chat_thread(thread_id: str) -> dict[str, Any] | None:
 async def upsert_chat_thread(
     thread_id: str, user_id: str, messages: list[dict]
 ) -> dict[str, Any]:
-    return await get_collection("ai_chat_history").find_one_and_update(
+    result = await get_collection("ai_chat_history").find_one_and_update(
         {"thread_id": thread_id},
         {
             "$set": {"messages": messages, "updated_at": datetime.now(timezone.utc)},
@@ -219,3 +226,4 @@ async def upsert_chat_thread(
         upsert=True,
         return_document=True,
     )
+    return _upserted(result, "ai_chat_history")

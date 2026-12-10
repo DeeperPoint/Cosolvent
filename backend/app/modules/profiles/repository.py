@@ -31,6 +31,8 @@ async def upsert_draft(user_id: str, participant_type: str, fields: dict) -> dic
         upsert=True,
         return_document=True,
     )
+    if result is None:  # an upsert always returns the document; anything else is a storage fault
+        raise RuntimeError(f"draft upsert for user {user_id} returned nothing")
     return result
 
 

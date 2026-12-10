@@ -19,8 +19,9 @@ from typing import Any
 
 from app.core.exceptions import AppError, ForbiddenError, NotFoundError, ServiceUnavailableError
 from app.core.marketplace_config import MarketplaceConfig
-from app.engine.visibility_engine import filter_fields_for_discovery
+from app.engine.visibility_engine import ViewerTier, filter_fields_for_discovery
 from app.modules.discovery import vector_service
+from app.modules.discovery.match_story import build_match_story
 from app.modules.knowledge import active_escape_hatches, maybe_record_gate_gap
 from app.modules.profiles import repository as profiles_repo
 
@@ -87,7 +88,7 @@ async def suggested_matches(
 
     # Admins see all fields on candidate profiles; owners see counterpart profiles
     # as an authenticated peer (which honors discovery.result_visibility).
-    candidate_tier = "owner" if is_admin else "authenticated"
+    candidate_tier: ViewerTier = "owner" if is_admin else "authenticated"
 
     # When the marketplace declares a matching profile for this target, use the
     # config-driven weighted-slot + hard-gate model; otherwise fall back to the
@@ -103,10 +104,17 @@ async def suggested_matches(
     results: list[dict[str, Any]] = []
     gated: list[dict[str, Any]] = []
     blocked_gates: dict[str, str] = {}  # gate_name -> reason, for the Loop-2 pull signal
+    from app.modules.profiles.privacy import hides_from
+
     for cand in candidates:
         cand_profile = cand.get("profile", {}) or {}
         cand_fields = cand_profile.get("fields", {}) or {}
         vector_score = float(cand.get("score", 0.0))
+
+        # A candidate who hid from this profile by name (privacy.hiding) is left out entirely,
+        # as if never indexed. An admin looking at someone's matches still sees everyone.
+        if not is_admin and hides_from(cand_profile, profile_id):
+            continue
 
         # GAP-18b: the symmetric blocker screen runs before anything else. A candidate
         # it excludes is dropped silently -- not added to `results` or `gated` -- so it
@@ -145,9 +153,13 @@ async def suggested_matches(
         composite = match_profile.vector_weight * vector_score
         slot_detail: dict[str, Any] = {}
         for slot in match_profile.slots:
-            s = _slot_score(slot.comparator, self_fields, cand_fields, slot.fields)
+            if slot.comparator == "reachability":
+                s, how = reach_score(slot, self_fields, cand_fields)
+                slot_detail[slot.name] = {"score": round(s, 6), "weight": slot.weight, "reason": how}
+            else:
+                s = _slot_score(slot.comparator, self_fields, cand_fields, slot.fields)
+                slot_detail[slot.name] = {"score": round(s, 6), "weight": slot.weight}
             composite += slot.weight * s
-            slot_detail[slot.name] = {"score": round(s, 6), "weight": slot.weight}
 
         # GAP-18c: modifiers add on top of the weighted budget -- never subtract, so
         # a candidate with no evidence scores exactly as if the modifier didn't exist,
@@ -160,7 +172,9 @@ async def suggested_matches(
             modifier_detail[modifier.name] = {"applied": applied, "bonus": bonus}
         composite = min(composite, 1.0)
 
-        gate_results = _evaluate_gates(cand_fields, match_profile.hard_gates, hatches_by_gate)
+        gate_results = _evaluate_gates(
+            cand_fields, match_profile.hard_gates, hatches_by_gate, self_fields
+        )
         entry["score"] = round(composite, 6)
         entry["score_breakdown"] = {
             "vector": round(vector_score, 6),
@@ -212,6 +226,12 @@ async def suggested_matches(
     results.sort(key=lambda r: (-r["score"], r["id"]))
     gated.sort(key=lambda r: (-r["score"], r["id"]))
 
+    # A plain-words "why this match" for every scored pair (match_story.py): built from
+    # the breakdown above and fields both sides may see, no LLM call.
+    if match_profile is not None:
+        for entry in results + gated:
+            entry["story"] = build_match_story(config, type_slug, self_fields, entry)
+
     out: dict[str, Any] = {
         "results": results,
         "total": len(results),
@@ -220,6 +240,145 @@ async def suggested_matches(
     if match_profile is not None:
         out["gated"] = gated
     return out
+
+
+async def match_report(
+    config: MarketplaceConfig,
+    *,
+    profile_id: str,
+    type_slug: str,
+    viewer: dict[str, Any],
+    candidate_id: str,
+) -> dict[str, Any]:
+    """One pair seen from both sides.
+
+    ``forward`` is the candidate as the viewer's own suggested_matches scores it.
+    ``inverse`` is the viewer's profile as the candidate's own matching would score it:
+    the same engine run from the other side, so asymmetries (a rule only one side has, a
+    route that reads the other side) show up honestly. The inverse is computed as the
+    candidate's owner, but it carries only the viewer's own fields, scores and gate
+    outcomes; a rule the candidate set for itself (``value_field``) is reported without
+    the candidate's requirement values, which may be private.
+    """
+    forward_all = await suggested_matches(
+        config, profile_id=profile_id, type_slug=type_slug, viewer=viewer,
+        limit=MAX_LIMIT, min_score=0.0,
+    )
+    forward = next(
+        (e for e in forward_all["results"] + (forward_all.get("gated") or [])
+         if e["id"] == candidate_id),
+        None,
+    )
+    if forward is None:
+        raise NotFoundError("This pair is not a match (screened out or not indexed)")
+
+    inverse = None
+    cand = await profiles_repo.get_profile_by_id(candidate_id)
+    if cand and cand.get("status") == "active":
+        cand_type = cand["participant_type"]
+        try:
+            inverse_all = await suggested_matches(
+                config, profile_id=candidate_id, type_slug=cand_type,
+                viewer={"_id": cand["user_id"], "role": "user"}, target_type=type_slug,
+                limit=MAX_LIMIT, min_score=0.0,
+            )
+        except AppError:
+            inverse_all = {"results": [], "gated": []}
+        inverse = next(
+            (e for e in inverse_all["results"] + (inverse_all.get("gated") or [])
+             if e["id"] == profile_id),
+            None,
+        )
+        if inverse is not None:
+            inverse = _redact_searcher_requirements(config, inverse, cand_type)
+    return {"forward": forward, "inverse": inverse}
+
+
+def _redact_searcher_requirements(
+    config: MarketplaceConfig, entry: dict[str, Any], searcher_type: str
+) -> dict[str, Any]:
+    """Strip the searcher's own requirement values from an entry shown to the candidate."""
+    profile = config.discovery.matching.profile_for(entry.get("participant_type", ""))
+    own_rules = {g.name for g in (profile.hard_gates if profile else []) if g.value_field}
+    if not own_rules:
+        return entry
+    pt = config.get_type(searcher_type)
+    who = (pt.name if pt else searcher_type).lower()
+    neutral = f"doesn't meet this {who}'s own requirement"
+    gates = []
+    for g in (entry.get("score_breakdown", {}) or {}).get("gates", []) or []:
+        if g.get("name") in own_rules:
+            g = {**g, "reason": neutral if g.get("reason") else None,
+                 "blocked_reason": neutral if g.get("blocked_reason") else None}
+        gates.append(g)
+    out = {**entry, "score_breakdown": {**entry.get("score_breakdown", {}), "gates": gates}}
+    story = entry.get("story")
+    if story:
+        own_blocked = sum(1 for g in gates if g.get("name") in own_rules and not g.get("passed"))
+        kept = [b for b in story.get("blocked", []) if not b.startswith("Your own requirement")]
+        out["story"] = {**story, "blocked": kept + [f"This {who}'s own requirement isn't met."] * min(own_blocked, 1)}
+        route = story.get("route")
+        if route and route.get("gate") in own_rules:
+            out["story"]["route"] = {**route, "would_have_blocked": neutral}
+    return out
+
+
+async def pair_block_reason(
+    config: MarketplaceConfig, profile_a: dict[str, Any], profile_b: dict[str, Any]
+) -> str | None:
+    """Why this pair can't deal, checked from BOTH sides, or None.
+
+    A hard rule often sits on one side's matching only (a buyer's certification rule
+    screens suppliers; the suppliers' matching has no such rule), so a pair either side's
+    matching blocks must stay blocked whoever starts the deal. The blocker screen counts
+    too. Approved routes (escape hatches) still unlock, exactly as in matching. The
+    reason is for logs and admins: callers facing a participant should not repeat it."""
+    hatches = None
+    for searcher, candidate in ((profile_a, profile_b), (profile_b, profile_a)):
+        profile = config.discovery.matching.profile_for(candidate.get("participant_type", ""))
+        if profile is None:
+            continue
+        s_fields = searcher.get("fields", {}) or {}
+        c_fields = candidate.get("fields", {}) or {}
+        if _blocked_by_screen(s_fields, c_fields, profile.blocker_screen):
+            return "screened out"
+        if not profile.hard_gates:
+            continue
+        if hatches is None:
+            hatches = await active_escape_hatches()
+        failed = [g for g in _evaluate_gates(c_fields, profile.hard_gates, hatches, s_fields)
+                  if not g["passed"]]
+        if failed:
+            return failed[0].get("reason") or failed[0]["name"]
+    return None
+
+
+async def pair_route(
+    config: MarketplaceConfig, profile_a: dict[str, Any], profile_b: dict[str, Any]
+) -> dict[str, Any] | None:
+    """The approved route that lets this pair through a hard rule, from either side, or
+    None (no rule applied, or the pair passes outright). Carried onto a deal so its brief
+    can say which route the deal depends on and what that route still requires."""
+    hatches = None
+    for searcher, candidate in ((profile_a, profile_b), (profile_b, profile_a)):
+        profile = config.discovery.matching.profile_for(candidate.get("participant_type", ""))
+        if profile is None or not profile.hard_gates:
+            continue
+        if hatches is None:
+            hatches = await active_escape_hatches()
+        labels = {g.name: g.label for g in profile.hard_gates}
+        for g in _evaluate_gates(candidate.get("fields", {}) or {}, profile.hard_gates, hatches,
+                                 searcher.get("fields", {}) or {}):
+            if g.get("unlocked") and g.get("unlocked_by"):
+                route = dict(g["unlocked_by"])
+                route.pop("condition", None)
+                route["gate"] = g["name"]
+                route["rule"] = labels.get(g["name"]) or f"the {g['name'].replace('_', ' ')} rule"
+                # A flag, not the engine's reason: the reason can carry one side's private
+                # value (or a searcher's own requirement), and both parties see the deal.
+                route["would_have_blocked"] = bool(g.get("blocked_reason"))
+                return route
+    return None
 
 
 def _resolve_target_type(
@@ -377,8 +536,39 @@ def _pair_score(comparator: str, a: Any, b: Any) -> float | None:
         union_start, union_end = min(a_start, b_start), max(a_end, b_end)
         union_days = (union_end - union_start).days + 1
         return overlap_days / union_days if union_days > 0 else 0.0
+    if comparator == "window_coverage":
+        # Overlap measured against the SHORTER window: "the need falls inside the time I'm
+        # available" is a full fit however much wider my availability is. Dividing by the
+        # union (window_overlap) marks the flexible side down for being flexible.
+        ra, rb = _to_date_range(a), _to_date_range(b)
+        if ra is None or rb is None:
+            return None
+        (a_start, a_end), (b_start, b_end) = ra, rb
+        overlap_days = max(0, (min(a_end, b_end) - max(a_start, b_start)).days + 1)
+        shorter_days = min((a_end - a_start).days, (b_end - b_start).days) + 1
+        return overlap_days / shorter_days if shorter_days > 0 else 0.0
+    if comparator == "answer_agreement":
+        agree, both = answer_agreement(a, b)
+        return agree / both if both else None
     # scalar_eq (default)
     return 1.0 if a == b else 0.0
+
+
+def answer_agreement(a: Any, b: Any) -> tuple[int, int]:
+    """(questions answered alike, questions both sides answered) for answers stored as
+    "<question>:<option>" tags. A tag without ":" is ignored; if one side lists the same
+    question twice, its last answer counts."""
+    def by_question(v: Any) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for tag in (v if isinstance(v, list) else [v] if v else []):
+            question, _, option = str(tag).partition(":")
+            if question and option:
+                out[question] = option
+        return out
+
+    qa, qb = by_question(a), by_question(b)
+    both = set(qa) & set(qb)
+    return sum(1 for q in both if qa[q] == qb[q]), len(both)
 
 
 def _slot_score(comparator: str, source_fields: dict[str, Any], cand_fields: dict[str, Any],
@@ -390,6 +580,39 @@ def _slot_score(comparator: str, source_fields: dict[str, Any], cand_fields: dic
         if (s := _pair_score(comparator, source_fields.get(f), cand_fields.get(f))) is not None
     ]
     return sum(scores) / len(scores) if scores else 0.0
+
+
+def reach_score(slot: Any, self_fields: dict[str, Any], cand_fields: dict[str, Any]) -> tuple[float, str]:
+    """Can the two sides actually meet? (score, how, in words). See the ``reachability``
+    comparator in marketplace_config.MatchSlot.
+
+    Asks "does anything prevent this", not "did both sides give the same answers": a side
+    willing to travel is never marked down because the other side didn't need it to.
+      1.0  every slot field is the same on both sides ("same region")
+      else the best ``reach.ways`` score whose condition holds, with its label
+      0.0  no way across, or a slot field missing on either side
+    then multiplied by every ``reach.factors`` entry whose condition holds."""
+    labels = ", ".join(f.replace("_", " ") for f in slot.fields)
+    values = [(self_fields.get(f), cand_fields.get(f)) for f in slot.fields]
+    if any(a in (None, "", []) or b in (None, "", []) for a, b in values):
+        return 0.0, f"{labels} missing"
+    rules = slot.reach
+    if all(str(a) == str(b) for a, b in values):
+        score, how = 1.0, f"same {labels}"
+    else:
+        best = None
+        for way in (rules.ways if rules else []):
+            if _condition_passes(cand_fields, way.when, self_fields) and (best is None or way.score > best.score):
+                best = way
+        if best is None:
+            return 0.0, f"different {labels}, and no way across"
+        score, how = best.score, f"different {labels}; {best.label}" if best.label else f"different {labels}"
+    for factor in (rules.factors if rules else []):
+        if _condition_passes(cand_fields, factor.when, self_fields):
+            score *= factor.factor
+            if factor.label:
+                how += f"; {factor.label}"
+    return score, how
 
 
 def _apply_op(val: Any, field: str, op: str, value: Any) -> tuple[bool, str]:
@@ -405,6 +628,11 @@ def _apply_op(val: Any, field: str, op: str, value: Any) -> tuple[bool, str]:
         allowed = value if isinstance(value, list) else [value]
         vals = val if isinstance(val, list) else [val]
         return (any(v in allowed for v in vals)), f"{field} must be one of {allowed} (got {val!r})"
+    if op == "covers":
+        need = {str(v) for v in (value if isinstance(value, list) else [value]) if v not in (None, "")}
+        have = {str(v) for v in (val if isinstance(val, list) else [val]) if v not in (None, "")}
+        missing = sorted(need - have)
+        return (not missing), f"{field} is missing {', '.join(missing)}"
     if op in ("gte", "lte"):
         nv, gv = _num(val), _num(value)
         if nv is None or gv is None:
@@ -414,17 +642,55 @@ def _apply_op(val: Any, field: str, op: str, value: Any) -> tuple[bool, str]:
     return True, ""
 
 
-def _check_gate(val: Any, gate: Any) -> tuple[bool, str]:
-    return _apply_op(val, gate.field, gate.op, gate.value)
+def gate_applies(gate: Any, self_fields: dict[str, Any] | None) -> bool:
+    """A searcher-owned rule (``value_field``) applies only when the searcher has set it.
+    With no searcher to read (a one-sided check), such a rule can't be judged, so it is
+    not applied."""
+    value_field = getattr(gate, "value_field", None)
+    if not value_field:
+        return True
+    return (self_fields or {}).get(value_field) not in (None, "", [])
 
 
-def _condition_passes(cand_fields: dict[str, Any], condition: dict[str, Any]) -> bool:
-    """Does a candidate satisfy an escape-hatch's alternative-compliance predicate?"""
+def _check_gate(
+    val: Any, gate: Any, self_fields: dict[str, Any] | None = None
+) -> tuple[bool, str]:
+    if not gate_applies(gate, self_fields):
+        return True, ""
+    value_field = getattr(gate, "value_field", None)
+    value = (self_fields or {}).get(value_field) if value_field else gate.value
+    return _apply_op(val, gate.field, gate.op, value)
+
+
+def _condition_passes(
+    cand_fields: dict[str, Any],
+    condition: dict[str, Any],
+    self_fields: dict[str, Any] | None = None,
+) -> bool:
+    """Does a candidate satisfy an escape-hatch's alternative-compliance predicate?
+
+    A route can depend on both sides of the pair (e.g. "this buyer accepts an equivalent
+    certificate AND the supplier holds one in the buyer's category"), so a condition may be:
+      - ``all``: a non-empty list of sub-conditions, every one of which must pass;
+      - ``side: "searcher"``: read ``field`` from the searching profile, not the candidate;
+      - ``value_field``: compare against the searcher's value of that field instead of
+        the literal ``value``.
+    With no searcher fields (or the searcher lacking a referenced field) such a predicate
+    fails closed, so the gate is enforced normally."""
+    self_fields = self_fields or {}
+    if condition.get("all") is not None:
+        subs = condition.get("all") or []
+        return bool(subs) and all(_condition_passes(cand_fields, c, self_fields) for c in subs)
     field = condition.get("field")
     if not field:
         return False
-    passed, _ = _apply_op(cand_fields.get(field), field, condition.get("op", "equals"),
-                          condition.get("value"))
+    source = self_fields if condition.get("side") == "searcher" else cand_fields
+    value = condition.get("value")
+    if condition.get("value_field"):
+        value = self_fields.get(condition["value_field"])
+        if value in (None, "", []):
+            return False
+    passed, _ = _apply_op(source.get(field), field, condition.get("op", "equals"), value)
     return passed
 
 
@@ -445,20 +711,25 @@ def _evaluate_gates(
     cand_fields: dict[str, Any],
     gates: list[Any],
     hatches_by_gate: dict[str, list[dict[str, Any]]] | None = None,
+    self_fields: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Evaluate every hard gate against a candidate's fields. A failed gate is
     re-checked against any active escape hatches for that gate (GAP-14): if the
     candidate satisfies a hatch's alternative-compliance condition, the gate is
     *unlocked* (passed, with the hatch's rationale) instead of excluding the match.
-    A gate that is neither satisfied nor unlocked carries a human-readable reason."""
+    A gate that is neither satisfied nor unlocked carries a human-readable reason.
+    ``self_fields`` (the searching profile) is needed for searcher-owned rules
+    (``value_field``) and two-sided hatch conditions; without it those don't apply."""
     hatches_by_gate = hatches_by_gate or {}
     out: list[dict[str, Any]] = []
     for gate in gates:
-        passed, reason = _check_gate(cand_fields.get(gate.field), gate)
+        passed, reason = _check_gate(cand_fields.get(gate.field), gate, self_fields)
         entry: dict[str, Any] = {"name": gate.name, "field": gate.field, "passed": passed,
                                  "reason": None}
         if not passed:
-            unlocked_by = _first_unlocking_hatch(cand_fields, hatches_by_gate.get(gate.name, []))
+            unlocked_by = _first_unlocking_hatch(
+                cand_fields, hatches_by_gate.get(gate.name, []), self_fields
+            )
             if unlocked_by is not None:
                 entry.update(passed=True, unlocked=True, unlocked_by=unlocked_by,
                              reason=None, blocked_reason=reason)
@@ -483,19 +754,23 @@ def _is_citable_hatch(hatch: dict[str, Any]) -> bool:
 
 
 def _first_unlocking_hatch(
-    cand_fields: dict[str, Any], hatches: list[dict[str, Any]]
+    cand_fields: dict[str, Any],
+    hatches: list[dict[str, Any]],
+    self_fields: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """The first escape hatch (if any) whose condition the candidate satisfies and
     whose route is cited and confirmed (see ``_is_citable_hatch``)."""
     for hatch in hatches:
         if not _is_citable_hatch(hatch):
             continue
-        if _condition_passes(cand_fields, hatch.get("condition", {})):
+        if _condition_passes(cand_fields, hatch.get("condition", {}), self_fields):
             return {
                 "hatch_id": hatch.get("id"),
                 "rationale": hatch.get("rationale", ""),
                 "condition": hatch.get("condition", {}),
                 "granting_authority": hatch.get("granting_authority"),
                 "edition": hatch.get("edition"),
+                # What the route still requires of the two sides before the work starts.
+                "requires": list((hatch.get("metadata") or {}).get("requires") or []),
             }
     return None

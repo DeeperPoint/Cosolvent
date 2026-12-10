@@ -97,6 +97,7 @@ class TestPreflight:
         pop = tmp_path / "population.json"
         pop.write_text("[]", encoding="utf-8")
         monkeypatch.setattr(settings, "synthetic_watermark_secret", "a-real-secret")
+        monkeypatch.setattr(settings, "demo_mode", "showcase")  # a demo population needs a demo deployment
 
         res = await provision.preflight(_plan(population=str(pop), index=False))
         assert res.status == "ok"
@@ -127,6 +128,7 @@ class TestPreflight:
         pop = tmp_path / "population.json"
         pop.write_text("[]", encoding="utf-8")
         monkeypatch.setattr(settings, "synthetic_watermark_secret", "a-real-secret")
+        monkeypatch.setattr(settings, "demo_mode", "showcase")
 
         called = AsyncMock(return_value=(False, "should not be consulted"))
         with patch.object(provision, "check_embedding_provider", new=called):
@@ -377,3 +379,75 @@ class TestSequencing:
         never.assert_not_awaited()
         # The connection is still released on the failure path.
         closed.assert_awaited()
+
+
+# ── the demo bootstrap stages: admin, routes, and the deployment-mode check ──
+
+class TestDemoBootstrapStages:
+    async def test_population_mode_must_match_the_deployment(self, monkeypatch, tmp_path):
+        from app.core.config import settings
+
+        pop = tmp_path / "population.json"
+        pop.write_text("[]", encoding="utf-8")
+        monkeypatch.setattr(settings, "synthetic_watermark_secret", "a-real-secret")
+        monkeypatch.setattr(settings, "demo_mode", "off")
+        res = await provision.preflight(_plan(population=str(pop), index=False, mode="demo"))
+        assert res.status == "failed" and "DEMO_MODE=off" in res.detail
+
+        monkeypatch.setattr(settings, "demo_mode", "live")
+        res = await provision.preflight(_plan(population=str(pop), index=False, mode="production"))
+        assert res.status == "failed" and "mode=demo" in res.detail
+
+    async def test_admin_needs_a_password_from_the_environment(self, monkeypatch):
+        monkeypatch.delenv(provision.ADMIN_PASSWORD_ENV, raising=False)
+        res = await provision.preflight(_plan(index=False, skip=("precompute",), admin_email="a@example.com"))
+        assert res.status == "failed" and provision.ADMIN_PASSWORD_ENV in res.detail
+
+    async def test_admin_stage_creates_once_and_then_skips(self, monkeypatch):
+        from app.core.exceptions import ConflictError
+
+        monkeypatch.setenv(provision.ADMIN_PASSWORD_ENV, "a-long-password")
+        create = AsyncMock(side_effect=[{"user_id": "a1"}, ConflictError("Admin already exists")])
+        with patch("app.modules.auth.service.bootstrap_admin", new=create):
+            first = await provision.admin(_plan(admin_email=" Admin@Example.com "))
+            second = await provision.admin(_plan(admin_email="admin@example.com"))
+        assert first.status == "ok" and second.status == "skipped"
+        create.assert_any_await("admin@example.com", "a-long-password")
+
+    async def test_routes_load_from_a_directory_once_each(self, tmp_path):
+        import json
+
+        route = {"gate_name": "certified", "condition": {"field": "country", "op": "equals", "value": "Canada"},
+                 "rationale": "Equivalent certificate", "granting_authority": "Reg 1, s.2",
+                 "evidence_status": "confirmed", "requires": ["Show the certificate"]}
+        (tmp_path / "01.json").write_text(json.dumps(route))
+        (tmp_path / "02.json").write_text(json.dumps({**route, "rationale": "Another way"}))
+        cfg = tmp_path / "m.yaml"
+        import yaml
+
+        raw = yaml.safe_load(open(CONFIG).read())
+        raw["discovery"]["matching"] = {"per_target": {"producer": {"vector_weight": 1.0, "hard_gates": [
+            {"name": "certified", "field": "country", "op": "equals", "value": "Canada"}]}}}
+        cfg.write_text(yaml.safe_dump(raw))
+
+        create = AsyncMock(return_value="h1")
+        existing = [{"gate_name": "certified", "rationale": "Another way"}]
+        with patch("app.modules.knowledge.create_escape_hatch", new=create), \
+             patch("app.modules.knowledge.list_escape_hatches", new=AsyncMock(return_value=existing)):
+            res = await provision.routes(ProvisionPlan(config_path=str(cfg), routes=str(tmp_path)))
+
+        assert res.status == "ok" and res.data == {"created": ["01.json"], "already_there": 1}
+        kwargs = create.await_args.kwargs
+        assert kwargs["evidence_status"] == "confirmed" and kwargs["metadata"] == {"requires": ["Show the certificate"]}
+
+    async def test_a_route_for_an_unknown_rule_fails_the_stage(self, tmp_path):
+        import json
+
+        (tmp_path / "r.json").write_text(json.dumps({"gate_name": "nope", "condition": {"field": "country"}}))
+        with patch("app.modules.knowledge.list_escape_hatches", new=AsyncMock(return_value=[])):
+            res = await provision.routes(_plan(routes=str(tmp_path)))
+        assert res.status == "failed" and "nope" in res.detail
+
+    def test_routes_run_after_the_population_and_before_the_showcase(self):
+        order = provision.RUN_ORDER
+        assert order.index("admin") < order.index("population") < order.index("routes") < order.index("precompute")

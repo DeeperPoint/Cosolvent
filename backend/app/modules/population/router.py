@@ -16,6 +16,7 @@ import json
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 
+from app.core.demo_policy import population_mode, population_mode_allowed
 from app.core.dependencies import get_config, require_admin
 from app.core.marketplace_config import MarketplaceConfig
 from app.modules.population import repository as repo
@@ -24,6 +25,17 @@ from app.modules.population.schemas import PopulationImportRequest, PopulationIm
 from app.modules.population.service import import_population
 
 router = APIRouter()
+
+
+def _check_mode(mode: str) -> None:
+    """No mixing: a demo deployment loads synthetic records only, production real ones only."""
+    if not population_mode_allowed(mode):
+        want = population_mode()
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            f"This deployment runs in {want} mode (DEMO_MODE), so it only loads mode={want} "
+            "populations. Synthetic and real people are never mixed.",
+        )
 
 
 @router.get("/count", summary="Count synthetic profiles currently loaded")
@@ -45,7 +57,9 @@ async def import_population_json(
 
     `mode="demo"` requires a valid synthetic watermark on every record;
     `mode="production"` rejects any watermarked record — the clean cutover.
+    The mode must match the deployment (see app/core/demo_policy.py).
     """
+    _check_mode(payload.mode)
     if not payload.records:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "No records supplied")
 
@@ -64,12 +78,18 @@ async def import_population_json(
 )
 async def import_population_file(
     file: UploadFile = File(..., description="population.json produced by ClientSynth"),
-    mode: str = Query("demo", pattern="^(demo|production)$"),
+    mode: str | None = Query(
+        None,
+        pattern="^(demo|production)$",
+        description="Defaults to the deployment's own mode; any other value is refused",
+    ),
     index: bool = Query(True, description="Generate embeddings and index into pgvector"),
     user: dict = Depends(require_admin),
     config: MarketplaceConfig = Depends(get_config),
 ) -> PopulationImportResult:
     """Ingest an uploaded population file — the same file the CLI consumes."""
+    mode = mode or population_mode()
+    _check_mode(mode)
     raw = await file.read()
     try:
         text = raw.decode("utf-8")

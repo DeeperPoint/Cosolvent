@@ -5,6 +5,7 @@ from io import BytesIO
 from typing import BinaryIO, cast
 
 from app.core.config import settings
+from app.core.demo_policy import refuse_in_demo
 from app.core.exceptions import AppError, ForbiddenError, NotFoundError
 from app.core.marketplace_config import MarketplaceConfig
 from app.engine.permission_engine import check_permission
@@ -27,8 +28,26 @@ async def upload_file_stream(
     category: str = "general",
     profile_id: str | None = None,
 ) -> dict:
-    normalized_privacy = _normalize_requested_privacy(privacy)
-    await _ensure_private_upload_allowed(user, config, normalized_privacy)
+    refuse_in_demo("uploaded files", user)  # synthetic people only (demo_policy.py)
+    from app.modules.files import media
+
+    replaces: list[dict] = []
+    found = media.kind_of(config, category)
+    if found is not None:
+        # A photo or profile file: its kind (config ``media``) sets who may upload it, the
+        # accepted types (by the file's first bytes) and its privacy. A one-only kind
+        # (an avatar) replaces the previous one once the new one is stored.
+        head = file_obj.read(media.SNIFF_BYTES)
+        file_obj.seek(0)
+        mine = [d for d in await repo.list_files_for_user(str(user["_id"])) if d.get("category") == category]
+        normalized_privacy, content_type = cast(
+            tuple[FilePrivacy, str], media.check_upload(config, category, user, head, len(mine))
+        )
+        if found[1].max == 1:
+            replaces = mine
+    else:
+        normalized_privacy = _normalize_requested_privacy(privacy)
+        await _ensure_private_upload_allowed(user, config, normalized_privacy)
 
     user_id = str(user["_id"])
     if not profile_id and user.get("role") != "admin":
@@ -57,6 +76,13 @@ async def upload_file_stream(
         except Exception:
             logger.exception("Failed to rollback uploaded file after metadata write error")
         raise
+
+    for old in replaces:
+        try:
+            await storage.delete_file(s3_key=old.get("s3_key"), url=old.get("url"))
+        except Exception:
+            logger.exception("Failed to delete a replaced media file", extra={"file_id": old.get("_id")})
+        await repo.delete_file(str(old["_id"]))
 
     response_url = await _resolve_file_url(file_doc, normalized_privacy)
     return _file_response(file_doc, privacy=normalized_privacy, url=response_url)
@@ -98,6 +124,7 @@ async def upload_file_for_application(
     Store a file for a pending public application (no user account yet).
     Forced public privacy; reassigned to the new profile when the application is approved.
     """
+    refuse_in_demo("uploaded files")  # anonymous applications are closed in a demo anyway
     normalized_privacy = _normalize_requested_privacy("public")
     uploaded = await storage.upload_fileobj(file_obj, filename, content_type)
     try:
@@ -138,9 +165,19 @@ async def get_file(file_id: str, user: dict) -> dict:
     if not file_doc:
         raise NotFoundError("File not found")
 
-    normalized_privacy = _normalize_stored_privacy(file_doc.get("privacy"))
+    from app.core.marketplace_config import get_marketplace_config
+    from app.modules.files import media
+
+    config = get_marketplace_config()
+    found = media.kind_of(config, file_doc.get("category"))
+    # A media file follows its kind's current rule, whatever privacy it was stored with.
+    normalized_privacy = (
+        cast(FilePrivacy, media.stored_privacy(found[1])) if found
+        else _normalize_stored_privacy(file_doc.get("privacy"))
+    )
     if normalized_privacy == "private":
-        if user.get("role") != "admin" and file_doc.get("user_id") != str(user["_id"]):
+        is_owner = user.get("role") == "admin" or file_doc.get("user_id") == str(user["_id"])
+        if not is_owner and not (found and await media.can_open(config, file_doc, user)):
             raise ForbiddenError("Access denied")
 
     response_url = await _resolve_file_url(file_doc, normalized_privacy)

@@ -21,6 +21,8 @@ class SearchResult(BaseModel):
 class SuggestedMatchSlot(BaseModel):
     score: float
     weight: float
+    #: how a reachability slot scored, in words ("different region; the buyer collects")
+    reason: str | None = None
 
 
 class SuggestedMatchGate(BaseModel):
@@ -38,6 +40,31 @@ class SuggestedMatchGate(BaseModel):
 class SuggestedMatchUnlockedGate(BaseModel):
     name: str
     rationale: str
+    granting_authority: str | None = None
+    edition: str | None = None
+
+
+class SuggestedMatchModifier(BaseModel):
+    applied: bool
+    bonus: float
+
+
+class MatchStoryRoute(BaseModel):
+    gate: str | None = None
+    would_have_blocked: str | None = None
+    rationale: str = ""
+    granting_authority: str | None = None
+    edition: str | None = None
+    # What the route still requires of the two sides (empty until routes record it).
+    requires: list[str] = []
+
+
+class MatchStory(BaseModel):
+    """Deterministic plain-words "why this match" (discovery/match_story.py)."""
+    headline: str
+    points: list[str]
+    route: MatchStoryRoute | None = None
+    blocked: list[str] = []
 
 
 class SuggestedMatchScoreBreakdown(BaseModel):
@@ -50,6 +77,8 @@ class SuggestedMatchScoreBreakdown(BaseModel):
     # profile is configured for the target type.
     slots: dict[str, SuggestedMatchSlot] | None = None
     gates: list[SuggestedMatchGate] | None = None
+    # GAP-18c additive bonuses, per modifier name.
+    modifiers: dict[str, SuggestedMatchModifier] | None = None
 
 
 class SuggestedMatchResult(BaseModel):
@@ -65,6 +94,8 @@ class SuggestedMatchResult(BaseModel):
     # GAP-14: gates that would have excluded this candidate but were unlocked by an
     # escape hatch. Present on ranked results, not gated ones.
     unlocked_gates: list[SuggestedMatchUnlockedGate] | None = None
+    # Present when a matching profile is configured for the target type.
+    story: MatchStory | None = None
 
 
 class SuggestedMatchesResponse(BaseModel):
@@ -74,3 +105,10 @@ class SuggestedMatchesResponse(BaseModel):
     # Candidates excluded by hard gates, ranked; only present when a matching
     # profile is configured.
     gated: list[SuggestedMatchResult] | None = None
+
+
+class MatchReportResponse(BaseModel):
+    """One pair from both sides: ``forward`` as the viewer scores the candidate,
+    ``inverse`` as the candidate's own matching would score the viewer."""
+    forward: SuggestedMatchResult
+    inverse: SuggestedMatchResult | None = None

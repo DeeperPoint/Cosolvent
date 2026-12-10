@@ -12,6 +12,7 @@ import logging
 import re
 import uuid
 from pathlib import PurePosixPath
+from collections.abc import Sequence
 from typing import Any
 
 from sqlalchemy import case, delete, desc, false, func, insert, or_, select, tuple_, update
@@ -424,7 +425,7 @@ async def search_reference_library(
     return _fuse(vector_rows, lexical_rows, top_k=top_k)
 
 
-def _fuse(vector_rows: list[Any], lexical_rows: list[Any], *, top_k: int) -> list[dict[str, Any]]:
+def _fuse(vector_rows: Sequence[Any], lexical_rows: Sequence[Any], *, top_k: int) -> list[dict[str, Any]]:
     """Reciprocal Rank Fusion over the two rankers' positions."""
     payloads: dict[str, dict[str, Any]] = {}
     fused: dict[str, float] = {}
@@ -529,7 +530,7 @@ async def set_gap_status(gap_id: str, status: str) -> bool:
             .values(status=status)
         )
         await session.commit()
-    return bool(result.rowcount)
+    return bool(getattr(result, "rowcount", 0))  # an UPDATE result carries rowcount
 
 
 async def maybe_record_gate_gap(
@@ -652,6 +653,27 @@ async def active_escape_hatches(vertical: str | None = None) -> dict[str, list[d
     return grouped
 
 
+async def set_escape_hatch_evidence(
+    hatch_id: str, evidence_status: str, granting_authority: str | None = None
+) -> bool:
+    """A curator's verdict on a route's evidence: ``confirmed`` lets a cited route
+    unlock gates, ``refuted``/``unconfirmed`` stops it. Optionally records the citation
+    at the same time, since confirming an uncited route would still not unlock anything."""
+    try:
+        hatch_uuid = uuid.UUID(hatch_id)
+    except ValueError:
+        return False
+    values: dict[str, Any] = {"evidence_status": evidence_status}
+    if granting_authority:
+        values["granting_authority"] = granting_authority
+    async with session_scope() as session:
+        result = await session.execute(
+            update(escape_hatches).where(escape_hatches.c.id == hatch_uuid).values(**values)
+        )
+        await session.commit()
+    return bool(getattr(result, "rowcount", 0))
+
+
 async def set_escape_hatch_status(hatch_id: str, status: str) -> bool:
     async with session_scope() as session:
         result = await session.execute(
@@ -660,7 +682,9 @@ async def set_escape_hatch_status(hatch_id: str, status: str) -> bool:
             .values(status=status)
         )
         await session.commit()
-    return bool(result.rowcount)
+    return bool(getattr(result, "rowcount", 0))  # an UPDATE result carries rowcount
+
+
 # ── Grounded domain Q&A over the reference library ────────────────────────────
 
 # Sentinel the model must emit when the excerpts cannot answer the question.
@@ -670,9 +694,14 @@ _NOT_COVERED_MSG = "This question isn't covered by the current reference library
 _GROUNDING_SYSTEM = (
     "You are a domain reference assistant for a curated knowledge library. "
     "Answer the question using ONLY the reference excerpts provided by the user. "
-    "Cite every excerpt you rely on inline using its bracketed key, e.g. [27_2025]. "
-    "Do not use any outside or prior knowledge. If the excerpts do not contain "
-    f"enough information to answer, reply with exactly: {_NOT_COVERED}"
+    "Do not use any outside or prior knowledge. "
+    "If any excerpt bears on the question, answer from it, even partly: say what the excerpts "
+    "support and, briefly, what they leave open. Don't decline because an excerpt uses other "
+    "words for the same thing (a synonym, an abbreviation, a broader or narrower term). "
+    f"Reply with exactly {_NOT_COVERED} (and nothing else) only when no excerpt is relevant. "
+    "Cite every excerpt you rely on inline with its key in square brackets, copied exactly, "
+    "one key per bracket, e.g. [27_2025] or [27_2025][other_key]. "
+    "Put nothing else inside the brackets: no page numbers, no commas, no file extensions."
 )
 
 _CITATION_RE = re.compile(r"\[([^\]\n]+)\]")
@@ -709,9 +738,49 @@ def _format_context(hits: list[dict[str, Any]], keys: list[str]) -> str:
     return "\n\n---\n\n".join(blocks)
 
 
+_KEY_SPLIT_RE = re.compile(r"\s*[,;]\s*")
+
+
+def _key_of(token: str, known: dict[str, str]) -> str | None:
+    """Map one token from inside a bracket to a retrieved key, tolerating the variants
+    models produce: case, quotes, a ".md" suffix, or a "pages/.../" prefix."""
+    t = token.strip().strip("'\"`").lower()
+    t = t.rsplit("/", 1)[-1]
+    if t.endswith(".md"):
+        t = t[:-3]
+    return known.get(t)
+
+
+def _normalize_citations(answer: str, keys: list[str]) -> str:
+    """Rewrite each bracket group to plain [key] tags the UI can render.
+
+    "[a, p.7]" -> "[a]", "[a; b]" -> "[a][b]", "[A.md]" -> "[a]". Tokens that aren't a
+    retrieved key (page numbers and the like) are dropped from a group that names a key;
+    a bracket naming no key is left exactly as written. Repeats of the same tag in a row
+    collapse to one."""
+    known = {k.lower(): k for k in keys}
+
+    def fix(m: re.Match[str]) -> str:
+        found: list[str] = []
+        for tok in _KEY_SPLIT_RE.split(m.group(1)):
+            k = _key_of(tok, known)
+            if k and k not in found:
+                found.append(k)
+        return "".join(f"[{k}]" for k in found) if found else m.group(0)
+
+    out = _CITATION_RE.sub(fix, answer)
+    return re.sub(r"(\[[^\]\n]+\])(?:\s*\1)+", r"\1", out)
+
+
 def _extract_citations(answer: str, hits: list[dict[str, Any]], keys: list[str]) -> list[Citation]:
     """Map the [key] tokens the model used back to the retrieved chunks."""
-    cited = set(_CITATION_RE.findall(answer))
+    known = {k.lower(): k for k in keys}
+    cited = {
+        k
+        for group in _CITATION_RE.findall(answer)
+        for tok in _KEY_SPLIT_RE.split(group)
+        if (k := _key_of(tok, known))
+    }
     by_key: dict[str, Citation] = {}
     for hit, key in zip(hits, keys):
         if key not in cited:
@@ -772,10 +841,12 @@ async def ask(
     ]
     raw = (await generate(messages, use_case="rag_query")).strip()
 
-    if raw.upper().startswith(_NOT_COVERED):
+    # The model sometimes explains itself before (or after) the marker; it's still a decline.
+    if _NOT_COVERED in raw.upper():
         await _record_gap(query, vertical, effective, "model_not_covered")
         return AskResponse(query=query, answered=False, answer=_NOT_COVERED_MSG, used_chunks=used_chunks)
 
+    raw = _normalize_citations(raw, keys)
     citations = _extract_citations(raw, hits, keys)
     if not citations:
         # Prose with no resolvable citation is not a grounded answer under the

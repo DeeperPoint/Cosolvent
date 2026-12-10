@@ -134,12 +134,33 @@ def main() -> None:
     provision_parser.add_argument("--population", default=None, help="Watermarked population JSON to load")
     provision_parser.add_argument("--schema-dir", default=None, help="Directory to publish profile-schema contracts into")
     provision_parser.add_argument("--mode", choices=["demo", "production"], default="demo")
+    provision_parser.add_argument("--admin-email", default=None,
+                                  help="Create the first admin (password from $BOOTSTRAP_ADMIN_PASSWORD)")
+    provision_parser.add_argument("--routes", default=None,
+                                  help="Route (escape hatch) JSON file, or a directory of them")
     provision_parser.add_argument("--no-index", action="store_true", help="Skip embedding/indexing")
     provision_parser.add_argument("--allow-partial", action="store_true", help="Precompute even when records were rejected or failed to index")
     provision_parser.add_argument("--only", default=None, help="Comma-separated stages to run exclusively")
     provision_parser.add_argument("--skip", default=None, help="Comma-separated stages to skip")
     provision_parser.add_argument("--dry-run", action="store_true", help="Print the plan without executing")
     provision_parser.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable results")
+    demo_parser = subparsers.add_parser(
+        "bootstrap-demo",
+        help="Stand up a demo in one command: admin, references, synthetic population, routes, showcase",
+    )
+    demo_parser.add_argument("--config", default=None, help="marketplace.yaml path (default: settings)")
+    demo_parser.add_argument("--admin-email", default=None,
+                             help="Create the first admin (password from $BOOTSTRAP_ADMIN_PASSWORD)")
+    demo_parser.add_argument("--references", default=None, help="CommonContext reference JSONL to load")
+    demo_parser.add_argument("--population", default=None, help="Watermarked population JSON to load")
+    demo_parser.add_argument("--routes", default=None, help="Route JSON file, or a directory of them")
+    demo_parser.add_argument("--schema-dir", default=None, help="Directory to publish profile-schema contracts into")
+    demo_parser.add_argument("--no-index", action="store_true", help="Skip embedding/indexing")
+    demo_parser.add_argument("--allow-partial", action="store_true",
+                             help="Precompute even when records were rejected or failed to index")
+    demo_parser.add_argument("--dry-run", action="store_true", help="Print the plan without executing")
+    demo_parser.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable results")
+
     verify_parser = subparsers.add_parser(
         "verify-population",
         help="Verify watermarks on a population file (no database required)",
@@ -198,12 +219,36 @@ def main() -> None:
             population=args.population,
             schema_dir=args.schema_dir,
             mode=args.mode,
+            admin_email=args.admin_email,
+            routes=args.routes,
             index=not args.no_index,
             allow_partial=args.allow_partial,
             only=_stages(args.only),
             skip=_stages(args.skip),
         )
         ok = provision_twin(plan, as_json=args.as_json, dry_run=args.dry_run)
+        # Exit here: falling through reached the wizard at the bottom of this function.
+        sys.exit(0 if ok else 1)
+    if args.command == "bootstrap-demo":
+        from app.core.config import settings
+        from app.core.demo_policy import is_demo
+        from cli.provision import ProvisionPlan, provision_twin
+
+        if not is_demo():
+            parser.error("bootstrap-demo needs a demo deployment: set DEMO_MODE (showcase, live or full)")
+        plan = ProvisionPlan(
+            config_path=args.config or settings.marketplace_config_path,
+            references=args.references,
+            population=args.population,
+            schema_dir=args.schema_dir,
+            mode="demo",
+            admin_email=args.admin_email,
+            routes=args.routes,
+            index=not args.no_index,
+            allow_partial=args.allow_partial,
+        )
+        ok = provision_twin(plan, as_json=args.as_json, dry_run=args.dry_run)
+        sys.exit(0 if ok else 1)
     if args.command == "verify-population":
         from cli.verify_population import verify_population
 

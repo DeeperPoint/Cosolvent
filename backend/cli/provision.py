@@ -27,9 +27,14 @@ import asyncio
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-STAGES = ("preflight", "configure", "knowledge", "contract", "population", "precompute")
+STAGES = ("preflight", "configure", "admin", "knowledge", "contract", "population", "routes", "precompute")
+RUN_ORDER = STAGES[1:]
+
+# The first admin's password is read from the environment, never from the command line,
+# where it would sit in shell history and the process list.
+ADMIN_PASSWORD_ENV = "BOOTSTRAP_ADMIN_PASSWORD"
 
 # The pgvector columns are fixed at this width; a provider emitting anything else
 # is rejected on every insert rather than at configuration time.
@@ -56,6 +61,10 @@ class ProvisionPlan:
     population: str | None = None
     schema_dir: str | None = None
     mode: str = "demo"
+    #: create the first admin with this email (password from $BOOTSTRAP_ADMIN_PASSWORD)
+    admin_email: str | None = None
+    #: a route (escape hatch) JSON file, or a directory of them, loaded in name order
+    routes: str | None = None
     index: bool = True
     allow_partial: bool = False
     only: tuple[str, ...] = ()
@@ -139,9 +148,34 @@ async def preflight(plan: ProvisionPlan) -> StageResult:
         ("references", plan.references),
         ("population", plan.population),
         ("domain schema", plan.domain_schema),
+        ("routes", plan.routes),
     ):
         if path and not Path(path).exists():
             problems.append(f"{label} file not found: {path}")
+    if plan.routes and plan.validates("routes") and Path(plan.routes).exists():
+        try:
+            route_files(plan.routes)
+        except ValueError as exc:
+            problems.append(str(exc))
+
+    # 2b. The deployment's mode decides which population loads: a demo (DEMO_MODE other
+    #     than off) takes only watermarked synthetic records, production only real ones.
+    #     Same rule as the API's population import (app/core/demo_policy.py).
+    if plan.population and plan.validates("population"):
+        from app.core.demo_policy import population_mode, population_mode_allowed
+
+        if not population_mode_allowed(plan.mode):
+            problems.append(
+                f"--mode {plan.mode} doesn't match this deployment (DEMO_MODE={settings.demo_mode} "
+                f"loads only mode={population_mode()} populations)"
+            )
+
+    # 2c. The first admin needs a password, from the environment.
+    if plan.admin_email and plan.validates("admin"):
+        import os
+
+        if len(os.environ.get(ADMIN_PASSWORD_ENV, "")) < 8:
+            problems.append(f"--admin-email needs ${ADMIN_PASSWORD_ENV} (at least 8 characters)")
 
     # 3. Indexing needs a usable embedding provider.
     needs_embeddings = plan.index and (
@@ -193,6 +227,71 @@ def configure(plan: ProvisionPlan) -> StageResult:
     )
 
 
+async def admin(plan: ProvisionPlan) -> StageResult:
+    """Create the first admin. An existing admin is left alone (skipped, not failed), so a
+    re-run of the whole provision is safe."""
+    if not plan.admin_email:
+        return StageResult("admin", "skipped", "no --admin-email given")
+    import os
+
+    from app.core.exceptions import ConflictError
+    from app.modules.auth.service import bootstrap_admin
+
+    try:
+        await bootstrap_admin(plan.admin_email.strip().lower(), os.environ[ADMIN_PASSWORD_ENV])
+    except ConflictError as exc:
+        return StageResult("admin", "skipped", str(exc))
+    return StageResult("admin", "ok", f"created {plan.admin_email.strip().lower()}")
+
+
+def route_files(path: str) -> list[Path]:
+    """The route JSON files at ``path`` (one file, or every *.json in a directory, by name)."""
+    p = Path(path)
+    files = sorted(p.glob("*.json")) if p.is_dir() else [p]
+    if not files:
+        raise ValueError(f"no route files (*.json) in {path}")
+    return files
+
+
+async def routes(plan: ProvisionPlan) -> StageResult:
+    """Load routes (escape hatches): the market's own exceptions to its hard rules, each with
+    the authority it rests on. Each file is the same body as ``POST /api/admin/escape-hatches``.
+    A route already active for the same rule with the same rationale is not added twice."""
+    if not plan.routes:
+        return StageResult("routes", "skipped", "no --routes given")
+
+    from app.core.marketplace_config import load_marketplace_config
+    from app.modules.knowledge import create_escape_hatch, list_escape_hatches
+    from app.modules.knowledge.schemas import EscapeHatchCreate
+
+    config = load_marketplace_config(plan.config_path)
+    gates = {g.name for mp in [config.discovery.matching.default, *config.discovery.matching.per_target.values()]
+             if mp for g in mp.hard_gates}
+    existing = {(h.get("gate_name"), h.get("rationale")) for h in await list_escape_hatches(status="active")}
+    created, kept = [], 0
+    for f in route_files(plan.routes):
+        body = EscapeHatchCreate(**json.loads(f.read_text()))
+        if body.gate_name not in gates:
+            return StageResult("routes", "failed", f"{f.name}: no hard gate named {body.gate_name!r} in the config")
+        if (body.gate_name, body.rationale) in existing:
+            kept += 1
+            continue
+        await create_escape_hatch(
+            gate_name=body.gate_name,
+            condition=body.condition.model_dump(),
+            rationale=body.rationale,
+            vertical=body.vertical,
+            metadata={"requires": body.requires} if body.requires else {},
+            granting_authority=body.granting_authority,
+            edition=body.edition,
+            evidence_status=body.evidence_status,
+        )
+        existing.add((body.gate_name, body.rationale))
+        created.append(f.name)
+    return StageResult("routes", "ok", f"created {len(created)}, already there {kept}",
+                       {"created": created, "already_there": kept})
+
+
 async def knowledge(plan: ProvisionPlan) -> StageResult:
     if not plan.references:
         return StageResult("knowledge", "skipped", "no --references given")
@@ -241,7 +340,8 @@ async def population(plan: ProvisionPlan) -> StageResult:
 
     config = load_marketplace_config(plan.config_path)
     records = load_population_file(plan.population)
-    res = await import_population(config, records, mode=plan.mode, do_index=plan.index)
+    mode: Literal["demo", "production"] = "production" if plan.mode == "production" else "demo"
+    res = await import_population(config, records, mode=mode, do_index=plan.index)
 
     rejected = res.rejected_watermark + res.skipped_invalid
     detail = (
@@ -330,7 +430,7 @@ async def run_stages(plan: ProvisionPlan) -> list[StageResult]:
         else:
             results.append(StageResult("preflight", "skipped", "excluded by --only/--skip"))
 
-        for stage in ("configure", "knowledge", "contract", "population", "precompute"):
+        for stage in RUN_ORDER:
             if not plan.runs(stage):
                 results.append(StageResult(stage, "skipped", "excluded by --only/--skip"))
                 continue
@@ -341,6 +441,10 @@ async def run_stages(plan: ProvisionPlan) -> list[StageResult]:
             try:
                 if stage == "configure":
                     res = configure(plan)
+                elif stage == "admin":
+                    res = await admin(plan)
+                elif stage == "routes":
+                    res = await routes(plan)
                 elif stage == "knowledge":
                     res = await knowledge(plan)
                 elif stage == "contract":
@@ -380,6 +484,7 @@ def describe_plan(plan: ProvisionPlan) -> list[str]:
     for stage, path in (
         ("configure", plan.domain_schema), ("knowledge", plan.references),
         ("contract", plan.schema_dir), ("population", plan.population),
+        ("admin", plan.admin_email), ("routes", plan.routes),
     ):
         if plan.runs(stage) and not path:
             note = "would compile the existing config" if stage == "configure" else "no input given - would be skipped"
