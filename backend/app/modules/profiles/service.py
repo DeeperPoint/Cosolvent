@@ -12,7 +12,7 @@ from pydantic import ValidationError
 from app.core.config import settings
 from app.core.database import get_collection
 from app.core.exceptions import AppError, ConflictError, ForbiddenError, NotFoundError
-from app.core.marketplace_config import MarketplaceConfig, get_marketplace_config
+from app.core.marketplace_config import FieldDefinition, IMAGE_FIELD, MarketplaceConfig, get_marketplace_config
 from app.core.security import hash_password
 
 import logging
@@ -316,7 +316,7 @@ async def get_my_profile(user: dict, config: MarketplaceConfig) -> dict:
     profile = await repo.get_profile_by_user(user_id)
     if not profile:
         raise NotFoundError("No profile found")
-    return _profile_response(profile, config, "owner")
+    return await _with_picture(_profile_response(profile, config, "owner"), profile, config, Viewer.of(user))
 
 
 async def get_profile(
@@ -339,7 +339,16 @@ async def get_profile(
         from app.modules.profiles.privacy import guard_view
 
         await guard_view(profile, current_user)  # hidden from this viewer by name: reads as missing
-    return _profile_response(profile, config, relation)
+    return await _with_picture(_profile_response(profile, config, relation), profile, config,
+                               Viewer.of(current_user))
+
+
+async def _with_picture(out: dict, profile: dict, config: MarketplaceConfig, viewer: Viewer) -> dict:
+    """The response with the picture beside the profile (files/picture.py)."""
+    from app.modules.files.picture import attach_pictures
+
+    await attach_pictures(config, viewer, [(out, profile)])
+    return out
 
 
 async def update_profile(
@@ -384,12 +393,19 @@ def _empty(value: Any) -> bool:
     return value in (None, "", []) or (isinstance(value, str) and not value.strip())
 
 
+def _answerable_fields(config: MarketplaceConfig, pt: str) -> list[FieldDefinition]:
+    """The fields a participant fills in by answering. Not the picture (``profile_image``): the
+    engine gives every schema one and a generator or an upload fills it, so it is never asked
+    for and doesn't count against a profile's strength."""
+    schema = config.profile_schemas.get(pt)
+    return [f for f in (schema.all_fields if schema else []) if f.name != IMAGE_FIELD]
+
+
 def _profile_strength(config: MarketplaceConfig, pt: str, fields: dict) -> int:
     """A 0-100 'profile strength' over ALL schema fields (required + optional). Distinct from
     onboarding `completeness` (required-only): strength keeps improving as optional detail is
     added, which is what the clarify loop drives — so answering a question always moves it."""
-    schema = config.profile_schemas.get(pt)
-    all_fields = list(schema.all_fields) if schema else []
+    all_fields = _answerable_fields(config, pt)
     if not all_fields:
         return 100
     filled = sum(1 for f in all_fields if not _empty(fields.get(f.name)))
@@ -411,8 +427,7 @@ async def next_clarification(user: dict, config: MarketplaceConfig) -> dict:
             raise NotFoundError("No profile or draft to clarify — register first")
         profile = _draft_response(draft)
     fields = (profile or {}).get("fields", {}) or {}
-    schema = config.profile_schemas.get(pt)
-    all_fields = list(schema.all_fields) if schema else []
+    all_fields = _answerable_fields(config, pt)
     strength = _profile_strength(config, pt, fields)
 
     # A field extracted with low confidence is worth more than an empty optional one:

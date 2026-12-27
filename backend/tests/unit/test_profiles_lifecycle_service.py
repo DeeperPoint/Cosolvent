@@ -332,7 +332,7 @@ async def test_get_profile_redacts_ai_fields_for_non_owner(mock_repo):
 
 @pytest.mark.asyncio
 async def test_get_profile_shows_protected_fields_only_after_opt_in_and_only_if_shared(mock_repo):
-    # The owner's ruling of 2026-12-20: another person sees public fields only, until both
+    # The ruling of 2026-12-20: another person sees public fields only, until both
     # opt in; then contact fields and what the owner chose to share, never private ones.
     cfg = load_marketplace_config(FIXTURES / "agriculture.yaml")
     stored = {

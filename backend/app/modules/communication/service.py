@@ -177,6 +177,7 @@ async def _with_people(conv: dict[str, Any], config: MarketplaceConfig, viewer_i
         config,
     )
     people = []
+    rows: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]] = []
     for part in conv.get("participants", []):
         part = dict(part)
         ptype = part.get("participant_type") or ""
@@ -198,7 +199,14 @@ async def _with_people(conv: dict[str, Any], config: MarketplaceConfig, viewer_i
 
                 # Only when this viewer may open it under the avatar kind's rule.
                 part["avatar_file_id"] = await avatar_id(config, str(part["user_id"]), ptype, viewer_id)
+            rows.append(({"participant_type": ptype, "fields": visible}, profile, part))
         people.append(part)
+    # One picture per person (files/picture.py), the same as on every other path.
+    from app.modules.files.picture import attach_pictures
+
+    await attach_pictures(config, Viewer(user_id=viewer_id or None), [(e, p) for e, p, _ in rows])
+    for entry, _, part in rows:
+        part["picture"] = entry["picture"]
     conv["participants"] = people
     return conv
 

@@ -89,6 +89,16 @@ class FieldDefinition(StrictModel):
         return v
 
 
+#: The field holding a participant's picture as a path (files/picture.py). Every profile schema
+#: has it: the engine adds it where a market doesn't declare it, so an import never drops it.
+IMAGE_FIELD = "profile_image"
+
+
+def _image_field() -> FieldDefinition:
+    return FieldDefinition(name=IMAGE_FIELD, label="Profile Image", type="file", required=False,
+                           visibility="public", searchable=False)
+
+
 class ProfileSection(StrictModel):
     name: str
     fields: list[FieldDefinition]
@@ -96,6 +106,21 @@ class ProfileSection(StrictModel):
 
 class ProfileSchema(StrictModel):
     sections: list[ProfileSection]
+
+    @model_validator(mode="after")
+    def _has_image_field(self) -> ProfileSchema:
+        declared = self.get_field(IMAGE_FIELD)
+        if declared is None:
+            if self.sections:
+                self.sections[0].fields.append(_image_field())
+            else:
+                self.sections.append(ProfileSection(name="Profile", fields=[_image_field()]))
+        elif declared.type != "file" or declared.required:
+            raise ValueError(
+                f"field '{IMAGE_FIELD}' holds the participant's picture: it must be an optional "
+                f"'file' field"
+            )
+        return self
 
     @property
     def all_fields(self) -> list[FieldDefinition]:

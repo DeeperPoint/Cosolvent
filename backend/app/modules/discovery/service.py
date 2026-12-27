@@ -9,6 +9,7 @@ from typing import Any
 from app.core.exceptions import AppError, ForbiddenError, NotFoundError, ServiceUnavailableError, UnauthorizedError
 from app.core.marketplace_config import MarketplaceConfig
 from app.engine.permission_engine import check_permission, has_completed_required_onboarding
+from app.modules.files.picture import attach_pictures
 from app.engine.visibility_engine import (
     Viewer,
     ViewerTier,
@@ -84,17 +85,21 @@ async def search(
 
     relations = await relations_to(who, [str(d.get("user_id") or "") for d in docs], config)
     serialized = []
+    rows: list[tuple[dict[str, Any], dict[str, Any]]] = []
     for doc in docs:
         if not config.profile_schemas.get(doc["participant_type"]):
             continue
         relation = relations.get(str(doc.get("user_id") or ""), "other")
-        serialized.append({
+        entry = {
             "id": str(doc["id"]),
             "participant_type": doc["participant_type"],
             "fields": visible_fields(config, doc, relation),
             "score": doc.get("score"),
             "ai_profile": doc.get("ai_profile") if relation in ("owner", "admin") else None,
-        })
+        }
+        serialized.append(entry)
+        rows.append((entry, doc))
+    await attach_pictures(config, who, rows)
 
     return await _drop_hidden(
         config, {"results": serialized, "total": total, "page": page, "page_size": page_size}, viewer
@@ -161,6 +166,7 @@ async def _search_plain_words(
         }
         for d in shown
     ]
+    await attach_pictures(config, viewer, list(zip(results, shown, strict=True)))
     return {"results": results, "total": len(ranked), "page": page, "page_size": page_size,
             "understood": reading.understood(), "leftover": reading.leftover}
 
@@ -192,7 +198,8 @@ async def list_type(
     docs = await repo.search_profiles(participant_type=type_slug, skip=skip, limit=page_size)
     total = await repo.count_profiles(participant_type=type_slug)
 
-    relations = await relations_to(Viewer.of(viewer), [str(d.get("user_id") or "") for d in docs], config)
+    who = Viewer.of(viewer)
+    relations = await relations_to(who, [str(d.get("user_id") or "") for d in docs], config)
     serialized = [
         {
             "id": str(doc["_id"]),
@@ -202,6 +209,7 @@ async def list_type(
         }
         for doc in docs
     ]
+    await attach_pictures(config, who, list(zip(serialized, docs, strict=True)))
     return await _drop_hidden(
         config, {"results": serialized, "total": total, "page": page, "page_size": page_size}, viewer
     )
@@ -334,6 +342,7 @@ async def _search_hybrid(
                 "id": doc_id,
                 "user_id": doc.get("user_id"),
                 "sharing": doc.get("sharing"),
+                "is_synthetic": doc.get("is_synthetic"),
                 "participant_type": type_slug,
                 "fields": doc.get("fields", {}),
                 "score": ranking_score,
@@ -411,6 +420,7 @@ async def _search_rag_strict(
             "id": row["id"],
             "user_id": profile.get("user_id"),
             "sharing": profile.get("sharing"),
+            "is_synthetic": profile.get("is_synthetic"),
             "participant_type": profile.get("participant_type", ""),
             "fields": profile.get("fields", {}),
             "score": float(row.get("score", 0.0)),

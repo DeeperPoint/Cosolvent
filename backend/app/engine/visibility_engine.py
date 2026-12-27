@@ -5,7 +5,7 @@ Every path that returns, stores or quotes another participant's fields passes th
 the profile view, deal party labels, facilitator candidates). The matching engine itself reads
 the stored record and never shows it to a person.
 
-What each relation sees (the owner's ruling of 2026-12-20):
+What each relation sees (the ruling of 2026-12-20):
 
 ==========================  ==========================================================
 ``owner`` / ``admin``       every field

@@ -1,4 +1,4 @@
-"""The one filter (engine/visibility_engine.py): every row of the owner's ruling of 2026-12-20."""
+"""The one filter (engine/visibility_engine.py): every row of the ruling of 2026-12-20."""
 
 from __future__ import annotations
 

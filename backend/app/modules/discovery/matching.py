@@ -20,6 +20,7 @@ from typing import Any
 from app.core.exceptions import AppError, ForbiddenError, NotFoundError, ServiceUnavailableError
 from app.core.marketplace_config import MarketplaceConfig
 from app.engine.visibility_engine import Viewer, relations_to, visible_fields
+from app.modules.files.picture import attach_pictures
 from app.modules.discovery import vector_service
 from app.modules.discovery.match_story import build_match_story
 from app.modules.knowledge import active_escape_hatches, maybe_record_gate_gap
@@ -234,6 +235,10 @@ async def suggested_matches(
     # asking may not read that field, say only which requirement is unmet.
     for entry in results + gated:
         _hide_unreadable_gate_values(config, entry)
+
+    # The picture beside each candidate (files/picture.py), by what this viewer may see.
+    by_id = {c["id"]: c.get("profile") or {} for c in candidates}
+    await attach_pictures(config, Viewer.of(viewer), [(e, by_id.get(e["id"], {})) for e in results + gated])
 
     # A plain-words "why this match" for every scored pair (match_story.py): built from
     # the breakdown above and fields both sides may see, no LLM call.

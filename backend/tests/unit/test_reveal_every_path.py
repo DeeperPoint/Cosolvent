@@ -1,5 +1,5 @@
 """Every path that shows one participant's fields to another goes through ``visible_fields``
-(engine/visibility_engine.py), and keeps the owner's ruling of 2026-12-20: another person sees
+(engine/visibility_engine.py), and keeps the ruling of 2026-12-20: another person sees
 public fields only until both opt in; then contact fields and what the owner chose to share;
 never a private field.
 

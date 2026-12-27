@@ -1306,14 +1306,41 @@ async def _labelled(deal: dict[str, Any], config: MarketplaceConfig) -> dict[str
     from app.modules.profiles.labels import type_name
 
     first = _disclosure_levels(config)[0]
-    names = await _party_labels(deal, config) if deal.get("disclosure_level", first) != first else {}
+    past_first = deal.get("disclosure_level", first) != first
+    names = await _party_labels(deal, config) if past_first else {}
     parties = []
     for p in deal.get("parties", []):
         q = {**p, "type_label": type_name(config, p.get("participant_type") or "")}
         if p.get("user_id") in names:
             q["display_name"] = names[p["user_id"]]
         parties.append(q)
+    await _party_pictures(deal, parties, config, past_first)
     return {**deal, "parties": parties}
+
+
+async def _party_pictures(
+    deal: dict[str, Any], parties: list[dict[str, Any]], config: MarketplaceConfig, past_first: bool
+) -> None:
+    """Each party's ``picture`` (files/picture.py). At the first, anonymous stage there is none:
+    a picture identifies the party as surely as the name that stage leaves out."""
+    from app.engine.visibility_engine import Viewer, visible_fields
+    from app.modules.files.picture import attach_pictures, no_picture
+    from app.modules.profiles.repository import get_profile_by_user
+
+    if not past_first:
+        for q in parties:
+            q["picture"] = no_picture()
+        return
+    rows = []
+    for q in parties:
+        prof = await get_profile_by_user(str(q.get("user_id") or "")) or {}
+        as_party = {**prof, "participant_type": q.get("participant_type") or ""}
+        # Every party reads the same pictures: public fields only, which is where the mark is.
+        rows.append(({"participant_type": as_party["participant_type"],
+                      "fields": visible_fields(config, as_party, "other") if prof else {}}, prof, q))
+    await attach_pictures(config, Viewer(), [(e, p) for e, p, _ in rows], deal_revealed=True)
+    for entry, _, q in rows:
+        q["picture"] = entry["picture"]
 
 
 async def _synthetic_parties(deal: dict[str, Any]) -> bool:
