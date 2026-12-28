@@ -184,3 +184,56 @@ def test_deal_list_filters_candidates_stored_before_the_fix(api, deals):
 def test_deal_without_slots_is_returned_without_them(api):
     listed = api.get("/api/deals").json()
     assert "facilitator_slots" not in next(d for d in listed if d["id"] == "d1")
+
+
+# ── assigning a facilitator ────────────────────────────────────────────────
+
+@pytest.fixture
+def notified(monkeypatch):
+    sent = AsyncMock()
+    monkeypatch.setattr(deals_service, "_notify", sent)
+    return sent
+
+
+def test_assigning_an_active_facilitator_of_the_slot_type_works(api, deals, notified):
+    response = api.post("/api/deals/d1/facilitators",
+                        json={"role_type": "recruiter", "status": "confirmed", "user_id": "u-rec"})
+    assert response.status_code == 200, response.text
+    assert deals["d1"]["facilitator_slots"] == [
+        {"role_type": "recruiter", "status": "confirmed", "user_id": "u-rec", "note": None}]
+    joined = [p for p in deals["d1"]["parties"] if p["user_id"] == "u-rec"]
+    assert joined and joined[0]["status"] == "pending_audience_consent"
+    notified.assert_awaited_once()
+
+
+def test_a_slot_can_be_waived_without_naming_anyone(api, deals, notified):
+    response = api.post("/api/deals/d1/facilitators", json={"role_type": "recruiter", "status": "waived"})
+    assert response.status_code == 200, response.text
+    assert deals["d1"]["facilitator_slots"][0]["status"] == "waived"
+
+
+@pytest.mark.parametrize("role_type", ["candidate", "employer", "nobody"])
+def test_assigning_refuses_a_type_that_is_not_a_facilitator(api, deals, notified, role_type):
+    response = api.post("/api/deals/d1/facilitators", json={"role_type": role_type, "status": "waived"})
+    assert response.status_code == 400
+    assert "not a facilitator type" in response.text
+    assert "facilitator_slots" not in deals["d1"]
+
+
+@pytest.mark.parametrize("user_id", ["u-cand", "u-nobody"])
+def test_assigning_refuses_someone_who_is_not_that_facilitator(api, deals, notified, user_id):
+    before = [dict(p) for p in deals["d1"]["parties"]]
+    response = api.post("/api/deals/d1/facilitators",
+                        json={"role_type": "recruiter", "status": "confirmed", "user_id": user_id})
+    assert response.status_code == 400
+    assert deals["d1"]["parties"] == before
+    assert "facilitator_slots" not in deals["d1"]
+    notified.assert_not_awaited()
+
+
+def test_assigning_refuses_a_facilitator_whose_profile_is_not_active(api, deals, notified, monkeypatch):
+    monkeypatch.setitem(PROFILES, "p-rec", {**RECRUITER, "status": "suspended"})
+    response = api.post("/api/deals/d1/facilitators",
+                        json={"role_type": "recruiter", "status": "confirmed", "user_id": "u-rec"})
+    assert response.status_code == 400
+    assert not any(p["user_id"] == "u-rec" for p in deals["d1"]["parties"])

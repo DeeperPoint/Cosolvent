@@ -834,6 +834,16 @@ def _assert_facilitator_type(role_type: str, config: MarketplaceConfig) -> None:
         raise AppError(f"'{role_type}' is not a facilitator type in this market", 400)
 
 
+async def _assert_active_facilitator(user_id: str, role_type: str) -> None:
+    """Only a participant with an active profile of ``role_type`` can fill that slot, so a
+    principal cannot bring some other account into the deal as a facilitator."""
+    from app.modules.profiles.repository import get_profile_by_user
+
+    prof = await get_profile_by_user(user_id)
+    if not prof or prof.get("participant_type") != role_type or prof.get("status") != "active":
+        raise AppError(f"That participant is not an active {role_type} in this market", 400)
+
+
 def _visible_candidate_fields(
     fields: dict[str, Any], role_type: str, config: MarketplaceConfig
 ) -> dict[str, Any]:
@@ -1057,6 +1067,9 @@ async def set_facilitator(deal_id: str, user: dict[str, Any], req: Any, config: 
     deal = await _get_or_404(deal_id)
     _assert_principal(deal, user["_id"])
     _assert_not_terminal(deal)
+    _assert_facilitator_type(req.role_type, config)
+    if req.user_id is not None:
+        await _assert_active_facilitator(req.user_id, req.role_type)
 
     slots = list(deal.get("facilitator_slots", []))
     slot = next((s for s in slots if s.get("role_type") == req.role_type), None)
