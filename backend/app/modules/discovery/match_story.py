@@ -21,7 +21,7 @@ import re
 from typing import Any
 
 from app.core.marketplace_config import MarketplaceConfig
-from app.engine.visibility_engine import filter_fields_for_discovery
+from app.engine.visibility_engine import visible_fields
 
 _YES_NO = {"true": "yes", "false": "no"}
 
@@ -166,15 +166,11 @@ def build_match_story(
     ``self_type`` profile whose raw fields are ``self_fields``."""
     cand_type = entry.get("participant_type", "")
     types = [cand_type, self_type]
-    self_schema = config.profile_schemas.get(self_type)
-    cand_schema = config.profile_schemas.get(cand_type)
-    self_vis = (
-        filter_fields_for_discovery(config, self_schema, self_fields, "authenticated")
-        if self_schema else {}
-    )
+    # A story quotes only what its reader may already read (engine/visibility_engine.py):
+    # the candidate's fields as the caller filtered them for this reader, and of the reader's
+    # own profile only what anyone may see, so the text is safe wherever it is shown.
+    self_vis = visible_fields(config, {"participant_type": self_type, "fields": self_fields}, "other")
     cand_vis = entry.get("fields", {}) or {}
-    if cand_schema:
-        cand_vis = filter_fields_for_discovery(config, cand_schema, cand_vis, "authenticated")
 
     bd = entry.get("score_breakdown", {}) or {}
     profile = config.discovery.matching.profile_for(cand_type)

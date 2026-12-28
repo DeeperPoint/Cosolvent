@@ -164,14 +164,18 @@ async def list_conversations(user: dict) -> list[dict]:
 
 
 async def _with_people(conv: dict[str, Any], config: MarketplaceConfig, viewer_id: str = "") -> dict[str, Any]:
-    """Attach to each participant what any logged-in user may already see of them: their
-    type's name, a short reference, the synthetic mark, and the summary fields
-    (``communication.summary_fields``) that pass the discovery visibility filter. Nothing
-    private, so it is safe whichever participant is viewing."""
-    from app.engine.visibility_engine import filter_fields_for_discovery
+    """Attach to each participant what the viewer may read of them: their type's name, a
+    short reference, the synthetic mark, and the summary fields
+    (``communication.summary_fields``) that ``visible_fields`` lets this viewer read."""
+    from app.engine.visibility_engine import Viewer, relations_to, visible_fields
     from app.modules.profiles.labels import short_ref, type_name
     from app.modules.profiles.repository import get_profile_by_user
 
+    relations = await relations_to(
+        Viewer(user_id=viewer_id or None),
+        [str(p.get("user_id") or "") for p in conv.get("participants", [])],
+        config,
+    )
     people = []
     for part in conv.get("participants", []):
         part = dict(part)
@@ -183,8 +187,9 @@ async def _with_people(conv: dict[str, Any], config: MarketplaceConfig, viewer_i
             part["profile_id"] = str(profile.get("_id") or profile.get("id"))
             part["ref"] = short_ref({**profile, "participant_type": ptype})
             part["is_synthetic"] = bool(profile.get("is_synthetic"))
-            visible = filter_fields_for_discovery(
-                config, schema, profile.get("fields", {}) or {}, "authenticated"
+            visible = visible_fields(
+                config, {**profile, "participant_type": ptype},
+                relations.get(str(part["user_id"]), "other"),
             )
             wanted = config.communication.summary_fields.get(ptype, [])
             part["public_fields"] = {k: visible[k] for k in wanted if k in visible}

@@ -555,30 +555,6 @@ async def get_deal(deal_id: str, user: dict[str, Any], config: MarketplaceConfig
     return await _deal_view(deal_id, user, config)
 
 
-async def is_sealed_from(viewer_id: str, owner_id: str, config: MarketplaceConfig) -> bool:
-    """True if ``viewer_id`` must be denied ``owner_id``'s protected fields on the
-    general profile-view path, despite being an ordinary authenticated user.
-
-    The disclosure protocol (GAP-6) redacts protected content out of story-version
-    narratives until mutual reveal consent advances a deal's ``disclosure_level`` —
-    but that redaction only covers the deal's own story content. Nothing stopped
-    the same two parties from fetching each other's raw profile directly and seeing
-    protected fields anyway, via the ordinary "authenticated -> protected" policy
-    that applies to every other pair of unrelated users. This closes that gap: any
-    deal the two share that hasn't reached the final disclosure level keeps them
-    sealed to one another, regardless of deal status (a deal that never advanced
-    disclosure before being cancelled did not retroactively earn a reveal).
-    """
-    if not viewer_id or not owner_id or viewer_id == owner_id:
-        return False
-    final = _final_level(config)
-    deals = await repo.list_deals_for_user(viewer_id)
-    return any(
-        deal.get("disclosure_level") != final and story.is_party(deal, owner_id)
-        for deal in deals
-    )
-
-
 # ── respond: acknowledge / annotate / correct (§5) ──────────────────────────────
 async def respond(deal_id: str, user: dict[str, Any], req: Any, config: MarketplaceConfig) -> dict[str, Any]:
     deal = await _get_or_404(deal_id)
@@ -847,14 +823,12 @@ async def _assert_active_facilitator(user_id: str, role_type: str) -> None:
 def _visible_candidate_fields(
     fields: dict[str, Any], role_type: str, config: MarketplaceConfig
 ) -> dict[str, Any]:
-    """What a deal principal may read of a facilitator candidate: the market's discovery
-    visibility for an authenticated viewer. A type with no schema shows nothing."""
-    from app.engine.visibility_engine import filter_fields_for_discovery
+    """What a deal principal may read of a facilitator candidate: what anyone may read of a
+    stranger (``visible_fields``, relation ``other``), since a candidate has opted in to
+    nothing yet. A type with no schema shows nothing."""
+    from app.engine.visibility_engine import visible_fields
 
-    schema = config.profile_schemas.get(role_type)
-    if schema is None:
-        return {}
-    return filter_fields_for_discovery(config, schema, fields or {}, "authenticated")
+    return visible_fields(config, {"participant_type": role_type, "fields": fields or {}}, "other")
 
 
 def _candidate_entry(
@@ -1309,11 +1283,20 @@ async def _party_labels(deal: dict[str, Any], config: MarketplaceConfig) -> dict
     from app.modules.profiles.labels import party_label
     from app.modules.profiles.repository import get_profile_by_user
 
+    from app.engine.visibility_engine import Relation, visible_fields
+
+    # Every party of the deal reads the same labels, so a label may use only what the parties
+    # may read of each other: public fields, and contact and shared ones once opted in.
+    final = _final_level(config)
     out: dict[str, str] = {}
     for p in deal.get("parties", []):
         prof = await get_profile_by_user(p.get("user_id"))
         if prof:
-            out[p["user_id"]] = party_label(config, {**prof, "participant_type": p.get("participant_type")})
+            as_party = {**prof, "participant_type": p.get("participant_type")}
+            relation: Relation = ("counterparty_revealed"
+                        if deal.get("disclosure_level") == final and p.get("user_id") in story.active_party_ids(deal)
+                        else "other")
+            out[p["user_id"]] = party_label(config, {**as_party, "fields": visible_fields(config, as_party, relation)})
     return out
 
 

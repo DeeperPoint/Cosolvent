@@ -51,6 +51,20 @@ class FieldDefinition(StrictModel):
     accepted_types: list[str] | None = None
     visibility: Literal["public", "protected", "private"] = "public"
     searchable: bool = False
+    #: The reveal level at which another party may read this field (engine/visibility_engine.py).
+    #: ``contact``: an identification or contact field, shown to a counterparty once both have
+    #: opted in (their shared deal is at the final disclosure level). More levels can be added
+    #: to this list later; only ``contact`` exists now.
+    reveal: Literal["contact"] | None = None
+
+    @model_validator(mode="after")
+    def reveal_not_on_private(self) -> FieldDefinition:
+        if self.reveal is not None and self.visibility == "private":
+            raise ValueError(
+                f"field '{self.name}': a private field is never shown to another user, so it "
+                f"cannot have reveal: {self.reveal}; make it protected"
+            )
+        return self
 
     @field_validator("options")
     @classmethod
@@ -152,6 +166,9 @@ class CommunicationConfig(StrictModel):
 # ── Discovery / AI settings ──────────────────────────────────────────────
 
 class ResultVisibility(StrictModel):
+    """Deprecated: still accepted so existing market files load, but it no longer decides what
+    a person sees. Every path uses ``visible_fields`` (engine/visibility_engine.py), under which
+    another participant sees ``public`` fields only until both sides opt in."""
     anonymous: Literal["public"] = "public"
     authenticated: Literal["public", "protected"] = "protected"
 

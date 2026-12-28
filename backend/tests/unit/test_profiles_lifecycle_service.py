@@ -320,41 +320,58 @@ async def test_get_profile_redacts_ai_fields_for_non_owner(mock_repo):
         }
     )
 
-    with patch("app.modules.profiles.service.is_sealed_from", new=AsyncMock(return_value=False)):
-        result = await service.get_profile(
-            "p1",
-            "producer",
-            cfg,
-            current_user={"_id": "viewer", "role": "user"},
-        )
+    result = await service.get_profile(
+        "p1",
+        "producer",
+        cfg,
+        current_user={"_id": "viewer", "role": "user"},
+    )
     assert result["ai_profile"] is None
     assert result["ai_profile_draft"] is None
 
 
 @pytest.mark.asyncio
-async def test_get_profile_seals_protected_fields_from_unrevealed_deal_counterparty(mock_repo):
-    # An ordinary authenticated stranger sees protected fields (documented policy).
+async def test_get_profile_shows_protected_fields_only_after_opt_in_and_only_if_shared(mock_repo):
+    # The owner's ruling of 2026-12-20: another person sees public fields only, until both
+    # opt in; then contact fields and what the owner chose to share, never private ones.
     cfg = load_marketplace_config(FIXTURES / "agriculture.yaml")
-    mock_repo.get_profile_by_id = AsyncMock(
-        return_value={
-            "_id": "p1",
-            "user_id": "owner",
-            "participant_type": "producer",
-            "status": "active",
-            "fields": {"farm_name": "North Ridge", "country": "Canada", "annual_production": 5000},
-        }
-    )
-    with patch("app.modules.profiles.service.is_sealed_from", new=AsyncMock(return_value=False)):
-        stranger = await service.get_profile(
-            "p1", "producer", cfg, current_user={"_id": "stranger", "role": "user"}
-        )
-    assert stranger["fields"]["annual_production"] == 5000
+    stored = {
+        "_id": "p1",
+        "user_id": "owner",
+        "participant_type": "producer",
+        "status": "active",
+        "fields": {"farm_name": "North Ridge", "country": "Canada", "annual_production": 5000,
+                   "financial_notes": "SECRET"},
+    }
+    mock_repo.get_profile_by_id = AsyncMock(return_value=stored)
+    final = cfg.story_progression.disclosure_levels[-1]
+    first = cfg.story_progression.disclosure_levels[0]
 
-    # But a viewer who shares an unrevealed deal with the owner is sealed to the
-    # same protected fields, even though they are just as "authenticated".
-    with patch("app.modules.profiles.service.is_sealed_from", new=AsyncMock(return_value=True)):
-        counterparty = await service.get_profile(
-            "p1", "producer", cfg, current_user={"_id": "counterparty", "role": "user"}
-        )
-    assert "annual_production" not in counterparty["fields"]
-    assert counterparty["fields"]["farm_name"] == "North Ridge"
+    def deal(level):
+        return {"_id": "d1", "disclosure_level": level, "parties": [
+            {"user_id": u, "role": "principal", "status": "active"} for u in ("owner", "counterparty")]}
+
+    async def view(user_id, deals):
+        with patch("app.modules.deals.repository.list_deals_for_user", new=AsyncMock(return_value=deals)):
+            return (await service.get_profile("p1", "producer", cfg,
+                                              current_user={"_id": user_id, "role": "user"}))["fields"]
+
+    stranger = await view("stranger", [])
+    assert "annual_production" not in stranger and "financial_notes" not in stranger
+    assert stranger["farm_name"] == "North Ridge"
+
+    unrevealed = await view("counterparty", [deal(first)])
+    assert "annual_production" not in unrevealed and "financial_notes" not in unrevealed
+
+    revealed_not_shared = await view("counterparty", [deal(final)])
+    assert "annual_production" not in revealed_not_shared and "financial_notes" not in revealed_not_shared
+
+    stored["sharing"] = {"on_opt_in": ["annual_production", "financial_notes"]}
+    revealed_shared = await view("counterparty", [deal(final)])
+    assert revealed_shared["annual_production"] == 5000
+    assert "financial_notes" not in revealed_shared   # private: never, even if listed
+
+    # A deal one of them has left reveals nothing.
+    left = deal(final)
+    left["parties"][1]["status"] = "exited"
+    assert "annual_production" not in await view("counterparty", [left])

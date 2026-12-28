@@ -9,7 +9,13 @@ from typing import Any
 from app.core.exceptions import AppError, ForbiddenError, NotFoundError, ServiceUnavailableError, UnauthorizedError
 from app.core.marketplace_config import MarketplaceConfig
 from app.engine.permission_engine import check_permission, has_completed_required_onboarding
-from app.engine.visibility_engine import ViewerTier, filter_fields_for_discovery
+from app.engine.visibility_engine import (
+    Viewer,
+    ViewerTier,
+    public_field_names,
+    relations_to,
+    visible_fields,
+)
 from app.modules.discovery import repository as repo
 from app.modules.discovery.vector_service import (
     count_profile_vectors_strict,
@@ -35,21 +41,25 @@ async def search(
     normalized_filters = dict(filters or {})
     _validate_filters(config, search_types, normalized_filters, viewer_tier)
 
+    who = Viewer.of(viewer)
+
     # Plain words ("barley growers in Canada, 500+ tonnes") read into exact conditions on the
-    # fields this searcher may see (discovery.plain_query). Private fields are never used.
+    # fields this searcher may read of a stranger (discovery.plain_query): public ones, so a
+    # condition can't be used to work out a hidden value. Private fields are never used.
     if query and participant_type and config.discovery.plain_query.enabled \
             and participant_type in config.profile_schemas:
-        from app.engine.visibility_engine import _allowed_discovery_visibilities
         from app.modules.discovery.plain_query import interpret
 
         searched_schema = config.profile_schemas[participant_type]
-        visible = _allowed_discovery_visibilities(config, viewer_tier) - {"private"}
-        allowed = {f.name for f in searched_schema.all_fields if f.visibility in visible}
+        if who.is_admin:
+            allowed = {f.name for f in searched_schema.all_fields if f.visibility != "private"}
+        else:
+            allowed = public_field_names(searched_schema)
         reading = interpret(config, participant_type, query, allowed)
         if reading.conditions:
             res = await _search_plain_words(
                 config=config, query=query, reading=reading, filters=normalized_filters,
-                type_slug=participant_type, viewer_tier=viewer_tier, page=page, page_size=page_size,
+                type_slug=participant_type, viewer=who, page=page, page_size=page_size,
             )
             return await _drop_hidden(config, res, viewer)
 
@@ -72,18 +82,18 @@ async def search(
         )
         docs = _paginate(docs, page, page_size)
 
+    relations = await relations_to(who, [str(d.get("user_id") or "") for d in docs], config)
     serialized = []
     for doc in docs:
-        schema = config.profile_schemas.get(doc["participant_type"])
-        if not schema:
+        if not config.profile_schemas.get(doc["participant_type"]):
             continue
-        filtered_fields = filter_fields_for_discovery(config, schema, doc.get("fields", {}), viewer_tier)
+        relation = relations.get(str(doc.get("user_id") or ""), "other")
         serialized.append({
             "id": str(doc["id"]),
             "participant_type": doc["participant_type"],
-            "fields": filtered_fields,
+            "fields": visible_fields(config, doc, relation),
             "score": doc.get("score"),
-            "ai_profile": doc.get("ai_profile") if viewer_tier == "owner" else None,
+            "ai_profile": doc.get("ai_profile") if relation in ("owner", "admin") else None,
         })
 
     return await _drop_hidden(
@@ -108,7 +118,7 @@ async def _drop_hidden(config: MarketplaceConfig, res: dict[str, Any], viewer: d
 
 async def _search_plain_words(
     *, config: MarketplaceConfig, query: str, reading: Any, filters: dict[str, Any], type_slug: str,
-    viewer_tier: ViewerTier, page: int, page_size: int,
+    viewer: Viewer, page: int, page_size: int,
 ) -> dict[str, Any]:
     """Every profile meeting all the conditions read from the words, ranked by how close the
     whole sentence is to the profile (vector search), then by the words left over. The response
@@ -138,15 +148,18 @@ async def _search_plain_words(
                        _lexical_score(reading.leftover, d.get("fields", {}) or {}, searchable)),
         reverse=True,
     )
+    shown = _paginate(ranked, max(page, 1), page_size)
+    relations = await relations_to(viewer, [str(d.get("user_id") or "") for d in shown], config)
     results = [
         {
             "id": str(d["_id"]),
             "participant_type": type_slug,
-            "fields": filter_fields_for_discovery(config, schema, d.get("fields", {}) or {}, viewer_tier),
+            "fields": visible_fields(config, {**d, "participant_type": type_slug},
+                                     relations.get(str(d.get("user_id") or ""), "other")),
             "score": vector_scores.get(str(d["_id"])),
             "ai_profile": None,
         }
-        for d in _paginate(ranked, max(page, 1), page_size)
+        for d in shown
     ]
     return {"results": results, "total": len(ranked), "page": page, "page_size": page_size,
             "understood": reading.understood(), "leftover": reading.leftover}
@@ -173,18 +186,19 @@ async def list_type(
     if not schema:
         raise NotFoundError("No profile schema for type")
 
-    viewer_tier: ViewerTier = "authenticated" if viewer else "anonymous"
     page = max(page, 1)
     skip = (page - 1) * page_size
 
     docs = await repo.search_profiles(participant_type=type_slug, skip=skip, limit=page_size)
     total = await repo.count_profiles(participant_type=type_slug)
 
+    relations = await relations_to(Viewer.of(viewer), [str(d.get("user_id") or "") for d in docs], config)
     serialized = [
         {
             "id": str(doc["_id"]),
             "participant_type": type_slug,
-            "fields": filter_fields_for_discovery(config, schema, doc.get("fields", {}), viewer_tier),
+            "fields": visible_fields(config, {**doc, "participant_type": type_slug},
+                                     relations.get(str(doc.get("user_id") or ""), "other")),
         }
         for doc in docs
     ]
@@ -318,6 +332,8 @@ async def _search_hybrid(
             ranking_score = vector_score if query_embedding is not None else lexical_score
             all_docs.append({
                 "id": doc_id,
+                "user_id": doc.get("user_id"),
+                "sharing": doc.get("sharing"),
                 "participant_type": type_slug,
                 "fields": doc.get("fields", {}),
                 "score": ranking_score,
@@ -393,6 +409,8 @@ async def _search_rag_strict(
         profile = row.get("profile", {})
         docs.append({
             "id": row["id"],
+            "user_id": profile.get("user_id"),
+            "sharing": profile.get("sharing"),
             "participant_type": profile.get("participant_type", ""),
             "fields": profile.get("fields", {}),
             "score": float(row.get("score", 0.0)),

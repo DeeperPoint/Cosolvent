@@ -13,7 +13,7 @@ from app.modules.discovery.schemas import MatchReportResponse, SuggestedMatchesR
 from app.modules.profiles import service
 from app.modules.profiles.register_helpers import ensure_role_matches_route
 from app.modules.profiles.register_request import parse_anonymous_register, parse_authenticated_register_body
-from app.modules.profiles.schemas import AIProfileActionResponse, DraftUpdateRequest, PrivacyUpdate
+from app.modules.profiles.schemas import AIProfileActionResponse, DraftUpdateRequest, PrivacyUpdate, SharingUpdate
 
 router = APIRouter()
 
@@ -210,6 +210,20 @@ async def update_my_privacy(
     _validate_type(type_slug, config)
     return await privacy.update(config, user, hidden_from_browse=body.hidden_from_browse,
                                 hide=body.hide, unhide=body.unhide)
+
+
+@router.put("/{type_slug}/me/sharing")
+async def update_my_sharing(
+    body: SharingUpdate,
+    type_slug: str = Path(...),
+    user: dict = Depends(get_current_user),
+    config: MarketplaceConfig = Depends(get_config),
+):
+    """Choose which of your protected fields a counterparty sees once you have both opted in
+    (engine/visibility_engine.py). Contact fields are shown then anyway; private ones never."""
+    _validate_type(type_slug, config)
+    ensure_role_matches_route(user, type_slug)
+    return await service.update_sharing(user, type_slug, config, body.on_opt_in)
 
 
 @router.post("/{type_slug}/{profile_id}/interest")

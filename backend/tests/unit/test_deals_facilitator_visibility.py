@@ -3,7 +3,8 @@
 Each path is run through the real router and service, with the database, the vector store and the
 embedding call replaced. Market: tests/test_config/talent.yaml, whose facilitator type is
 ``recruiter``; the test gives a recruiter one public, one protected and one private field, and
-makes its availability fields private, so a leak shows as a value that should not be there.
+makes its availability fields private, so a leak shows as a value that should not be there. A
+candidate has opted in to nothing, so only the public field may show.
 """
 
 from __future__ import annotations
@@ -102,7 +103,7 @@ def assert_sealed(candidate):
     for name in PRIVATE:
         assert name not in fields, name
     assert fields["company_name"] == "Northline Talent"     # public
-    assert fields["fee_band"] == "B"                         # protected: talent shows it to signed-in users
+    assert "fee_band" not in fields                          # protected: hidden until both opt in
     # Availability is worked out from the visible fields, and both of its inputs are private here.
     assert "availability" not in candidate
 
