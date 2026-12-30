@@ -22,6 +22,7 @@ from app.engine.schema_engine import compute_completeness, validate_profile_fiel
 from app.engine.visibility_engine import ViewerTier, filter_fields, get_viewer_tier
 from app.modules.auth import repository as auth_repo
 from app.modules.deals.service import is_sealed_from
+from app.modules.discovery.materiality import material_changes
 from app.modules.files import repository as files_repo
 from app.modules.files import service as files_service
 from app.modules.profiles.ai_generation import generate_profile_content
@@ -382,13 +383,19 @@ async def update_profile(
         ) from exc
     completeness = compute_completeness(config, pt, validated)
 
+    # Which fields the scorers actually read is declared in the marketplace config,
+    # so whether this edit can move a match is derived rather than guessed. A
+    # wrong "no" costs one sweep tick of latency, never a lost match --
+    # discovery/materiality.py explains why that is the safe direction.
+    changed = material_changes(config, pt, profile.get("fields") or {}, validated)
+
     updated = await repo.update_profile(profile_id, {
         "fields": validated,
         "completeness": completeness,
     })
     if updated is None:  # deleted between the read above and this write
         raise NotFoundError("Profile not found")
-    await _queue_profile_index(profile_id)
+    await _queue_profile_index(profile_id, rematch=bool(changed))
     return _profile_response(updated, config, "owner")
 
 
@@ -1026,10 +1033,19 @@ def _ai_action_response(profile: dict | None, action_status: str) -> dict:
     }
 
 
-async def _queue_profile_index(profile_id: str) -> None:
+async def _queue_profile_index(profile_id: str, *, rematch: bool = True) -> None:
+    """Re-index a profile, and by default re-run deferred matching for it.
+
+    ``rematch=False`` is for an edit that changed no field any scorer reads: the
+    embedding is still rebuilt, but the matching pass is skipped because it could
+    not find anything new. Every caller but the field-update path leaves the
+    default, since a profile that is new, approved or newly live has no previous
+    version to call the change immaterial against.
+    """
     await enqueue_job(
         "app.workers.profile_indexing.index_profile_task",
         profile_id,
+        rematch,
         required=False,
     )
 

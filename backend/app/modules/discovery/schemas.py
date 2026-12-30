@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import datetime
+
 from pydantic import BaseModel, Field
 
 
@@ -105,6 +107,56 @@ class SuggestedMatchesResponse(BaseModel):
     # Candidates excluded by hard gates, ranked; only present when a matching
     # profile is configured.
     gated: list[SuggestedMatchResult] | None = None
+
+
+class StandingInterestRequest(BaseModel):
+    """A need to remember, so a counterpart arriving later still reaches this profile."""
+
+    target_type: str | None = Field(
+        default=None,
+        description="Counterpart type to watch. Defaults to the first opposite-role type.",
+    )
+    criteria: dict | None = Field(
+        default=None,
+        description="Structured conditions: equality, a list of acceptable values, "
+                    "or {'min': x, 'max': y} for a range.",
+    )
+    min_score: float = Field(
+        default=0.0, ge=0.0, le=1.0,
+        description="Composite score a candidate must reach before it is recorded at all.",
+    )
+    expires_at: datetime | None = Field(
+        default=None,
+        description="When this need lapses — the availability window. Open-ended if unset.",
+    )
+
+
+class StandingInterest(BaseModel):
+    id: str
+    profile_id: str
+    participant_type: str
+    target_type: str
+    criteria: dict
+    min_score: float
+    status: str
+    expires_at: datetime | None = None
+    last_swept_at: datetime | None = None
+    created_at: datetime | None = None
+
+
+class InterestMatch(BaseModel):
+    id: str
+    interest_id: str
+    profile_id: str
+    candidate_profile_id: str
+    score: float
+    score_breakdown: dict
+    state: str
+    scorer_version: str
+    #: "arrival" or "sweep" — which path found it. The ratio says whether the
+    #: safety net is still catching things the arrival path misses.
+    matched_by: str
+    matched_at: datetime | None = None
 
 
 class MatchReportResponse(BaseModel):
