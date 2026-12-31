@@ -114,21 +114,27 @@ def _read_numbers(config: MarketplaceConfig, text: str, allowed_fields: set[str]
             continue
         units = "|".join(re.escape(u.lower()) for u in sorted(num.units, key=len, reverse=True))
         unit = rf"\s*(?:{units})\b"
-        n = r"(\d+(?:\.\d+)?)"
+        # "1,500" is one number, not a "1" followed by "500".
+        n = r"((?<!\d)\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
+        # A negated limit points the other way: "no more than 5" is a maximum.
+        neg = r"\b(?:no|not)\s+"
+        plain = r"(?<!\bno\s)(?<!\bnot\s)"
         patterns = [
-            (rf"(?:at least|over|more than|minimum(?: of)?|min\.?)\s*{n}\s*\+?{unit}", "gte"),
+            (rf"(?:at least|{plain}(?:over|more than)|minimum(?: of)?|min\.?"
+             rf"|{neg}(?:under|less than|fewer than))\s*{n}\s*\+?{unit}", "gte"),
             (rf"{n}\s*\+{unit}", "gte"),
-            (rf"(?:under|less than|fewer than|at most|up to|maximum(?: of)?|max\.?)\s*{n}{unit}", "lte"),
+            (rf"(?:{plain}(?:under|less than|fewer than)|at most|up to|maximum(?: of)?|max\.?"
+             rf"|{neg}(?:over|more than))\s*{n}{unit}", "lte"),
             (rf"{n}{unit}\s*(?:or more|and up)", "gte"),
             (rf"{n}{unit}", "gte"),
         ]
         for pat, op in patterns:
             m = re.search(pat, text, re.IGNORECASE)
             if m:
-                value = float(m.group(1))
+                value = float(m.group(1).replace(",", ""))
                 word = num.label or num.units[0]
                 reading.conditions.append(Condition(
-                    num.field, op, [value], f"{'at least' if op == 'gte' else 'at most'} {value:g} {word}"
+                    num.field, op, [value], f"{'at least' if op == 'gte' else 'at most'} {value:.15g} {word}"
                 ))
                 text = text[: m.start()] + " " + text[m.end():]
                 break
