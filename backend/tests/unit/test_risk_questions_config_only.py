@@ -43,7 +43,7 @@ RISK_NAMES = [r["name"] for r in RISKS]
 
 
 def _config() -> MarketplaceConfig:
-    raw = yaml.safe_load((ROOT / "marketplace.yaml").read_text())
+    raw = yaml.safe_load((ROOT / "marketplace-machine-market.yaml").read_text())
     for slug in ("machine_shop", "buyer"):
         raw["profile_schemas"][slug]["sections"].append({"name": "How you handle risk", "fields": RISKS})
     # A market author may well list them as filters; the engine must still not let a stranger use them.
