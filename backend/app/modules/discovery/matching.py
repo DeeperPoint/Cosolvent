@@ -19,7 +19,8 @@ from typing import Any
 
 from app.core.exceptions import AppError, ForbiddenError, NotFoundError, ServiceUnavailableError
 from app.core.marketplace_config import MarketplaceConfig
-from app.engine.visibility_engine import ViewerTier, filter_fields_for_discovery
+from app.engine.visibility_engine import Viewer, relations_to, visible_fields
+from app.modules.files.picture import attach_pictures
 from app.modules.discovery import vector_service
 from app.modules.discovery.match_story import build_match_story
 from app.modules.discovery.scoring import (
@@ -95,12 +96,16 @@ async def suggested_matches(
         limit=safe_limit,
     )
 
-    target_schema = config.profile_schemas.get(resolved_target)
     self_fields = profile.get("fields", {}) or {}
 
-    # Admins see all fields on candidate profiles; owners see counterpart profiles
-    # as an authenticated peer (which honors discovery.result_visibility).
-    candidate_tier: ViewerTier = "owner" if is_admin else "authenticated"
+    # What the person asking may read of each candidate (visible_fields): an admin sees every
+    # field; the owner sees a candidate's public fields, and more only once the two have opted
+    # in to each other. Scoring and gates below still read the whole record.
+    relations = await relations_to(
+        Viewer.of(viewer),
+        [str((c.get("profile") or {}).get("user_id") or "") for c in candidates],
+        config,
+    )
 
     # When the marketplace declares a matching profile for this target, use the
     # config-driven weighted-slot + hard-gate model; otherwise fall back to the
@@ -147,10 +152,10 @@ async def suggested_matches(
         if scored.blocked:
             continue
 
-        filtered_fields = (
-            filter_fields_for_discovery(config, target_schema, cand_fields, candidate_tier)
-            if target_schema
-            else {}
+        filtered_fields = visible_fields(
+            config,
+            {**cand_profile, "participant_type": resolved_target},
+            relations.get(str(cand_profile.get("user_id") or ""), "other"),
         )
         entry: dict[str, Any] = {
             "id": cand["id"],
@@ -190,6 +195,15 @@ async def suggested_matches(
     # that the SQL layer ranked purely by cosine distance.
     results.sort(key=lambda r: (-r["score"], r["id"]))
     gated.sort(key=lambda r: (-r["score"], r["id"]))
+
+    # A gate's reason quotes the candidate's own value ("... (got 320)"). Where the person
+    # asking may not read that field, say only which requirement is unmet.
+    for entry in results + gated:
+        _hide_unreadable_gate_values(config, entry)
+
+    # The picture beside each candidate (files/picture.py), by what this viewer may see.
+    by_id = {c["id"]: c.get("profile") or {} for c in candidates}
+    await attach_pictures(config, Viewer.of(viewer), [(e, by_id.get(e["id"], {})) for e in results + gated])
 
     # A plain-words "why this match" for every scored pair (match_story.py): built from
     # the breakdown above and fields both sides may see, no LLM call.
@@ -257,6 +271,22 @@ async def match_report(
         if inverse is not None:
             inverse = _redact_searcher_requirements(config, inverse, cand_type)
     return {"forward": forward, "inverse": inverse}
+
+
+def _hide_unreadable_gate_values(config: MarketplaceConfig, entry: dict[str, Any]) -> None:
+    """Replace a gate reason that would quote a value the reader can't read (one not in the
+    entry's ``fields``, which ``visible_fields`` already filtered for this reader)."""
+    readable = entry.get("fields") or {}
+    for g in (entry.get("score_breakdown") or {}).get("gates") or []:
+        field = g.get("field")
+        if not field or field in readable:
+            continue
+        schema = config.profile_schemas.get(entry.get("participant_type", ""))
+        fd = schema.get_field(field) if schema else None
+        neutral = f"{(fd.label if fd else field.replace('_', ' '))} doesn't meet this requirement"
+        for key in ("reason", "blocked_reason"):
+            if g.get(key):
+                g[key] = neutral
 
 
 def _redact_searcher_requirements(

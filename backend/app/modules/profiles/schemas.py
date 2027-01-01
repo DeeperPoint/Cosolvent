@@ -53,6 +53,13 @@ class AIProfileActionResponse(BaseModel):
     ai_profile_updated_at: str | None = None
 
 
+class SharingUpdate(BaseModel):
+    """The protected fields you choose to show a counterparty once you have both opted in.
+    The list replaces the current one; an empty list shares nothing beyond contact details."""
+
+    on_opt_in: list[str]
+
+
 class PrivacyUpdate(BaseModel):
     """Change your own hiding settings; leave a field out to keep it."""
 

@@ -162,8 +162,10 @@ def test_modifier_and_proximity_wording():
                                                                      "primary_crops": ["Wheat"]},
                    score_breakdown={"slots": {"scale": {"score": 0.8, "weight": 0.25}},
                                     "modifiers": {"has_crops": {"applied": True, "bonus": 0.05}}})
-    # annual_production is protected: visible to a logged-in viewer, so values are named.
-    assert "Annual Production: 100 and 120 (80% close)." in story["points"]
+    # annual_production is protected: hidden from the other side until both opt in, so the
+    # story gives the score without either value.
+    assert "Scale: 80%." in story["points"]
+    assert not any("100" in p or "120" in p for p in story["points"])
     assert "Crops on file: Wheat (+0.05)." in story["points"]
 
 

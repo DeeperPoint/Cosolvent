@@ -489,6 +489,8 @@ async def _deal_view(deal_id: str, user: dict[str, Any], config: MarketplaceConf
     role = story.party_role(deal, user["_id"])
 
     view = _serialize(deal)
+    if "facilitator_slots" in deal:
+        view["facilitator_slots"] = _visible_slots(deal["facilitator_slots"], config)
     view["current_version"] = _version_view(deal, current, responses, config) if current else None
     view["current_milestone"] = _version_view(deal, milestone, responses, config) if milestone else None
     if role == "principal":
@@ -539,36 +541,18 @@ def _version_view(
     return v
 
 
-async def list_deals(user: dict[str, Any]) -> list[dict[str, Any]]:
-    return [_serialize(d) for d in await repo.list_deals_for_user(user["_id"])]
+async def list_deals(user: dict[str, Any], config: MarketplaceConfig) -> list[dict[str, Any]]:
+    out = []
+    for d in await repo.list_deals_for_user(user["_id"]):
+        view = _serialize(d)
+        if "facilitator_slots" in d:
+            view["facilitator_slots"] = _visible_slots(d["facilitator_slots"], config)
+        out.append(view)
+    return out
 
 
 async def get_deal(deal_id: str, user: dict[str, Any], config: MarketplaceConfig) -> dict[str, Any]:
     return await _deal_view(deal_id, user, config)
-
-
-async def is_sealed_from(viewer_id: str, owner_id: str, config: MarketplaceConfig) -> bool:
-    """True if ``viewer_id`` must be denied ``owner_id``'s protected fields on the
-    general profile-view path, despite being an ordinary authenticated user.
-
-    The disclosure protocol (GAP-6) redacts protected content out of story-version
-    narratives until mutual reveal consent advances a deal's ``disclosure_level`` —
-    but that redaction only covers the deal's own story content. Nothing stopped
-    the same two parties from fetching each other's raw profile directly and seeing
-    protected fields anyway, via the ordinary "authenticated -> protected" policy
-    that applies to every other pair of unrelated users. This closes that gap: any
-    deal the two share that hasn't reached the final disclosure level keeps them
-    sealed to one another, regardless of deal status (a deal that never advanced
-    disclosure before being cancelled did not retroactively earn a reveal).
-    """
-    if not viewer_id or not owner_id or viewer_id == owner_id:
-        return False
-    final = _final_level(config)
-    deals = await repo.list_deals_for_user(viewer_id)
-    return any(
-        deal.get("disclosure_level") != final and story.is_party(deal, owner_id)
-        for deal in deals
-    )
 
 
 # ── respond: acknowledge / annotate / correct (§5) ──────────────────────────────
@@ -815,6 +799,69 @@ def _availability_sort_key(entry: dict[str, Any]) -> tuple[float, float]:
     )
 
 
+def _facilitator_types(config: MarketplaceConfig) -> set[str]:
+    return {pt.slug for pt in config.participant_types if pt.role == "facilitator"}
+
+
+def _assert_facilitator_type(role_type: str, config: MarketplaceConfig) -> None:
+    """A facilitator search may only name one of this market's facilitator types; any other
+    participant type is refused rather than searched."""
+    if role_type not in _facilitator_types(config):
+        raise AppError(f"'{role_type}' is not a facilitator type in this market", 400)
+
+
+async def _assert_active_facilitator(user_id: str, role_type: str) -> None:
+    """Only a participant with an active profile of ``role_type`` can fill that slot, so a
+    principal cannot bring some other account into the deal as a facilitator."""
+    from app.modules.profiles.repository import get_profile_by_user
+
+    prof = await get_profile_by_user(user_id)
+    if not prof or prof.get("participant_type") != role_type or prof.get("status") != "active":
+        raise AppError(f"That participant is not an active {role_type} in this market", 400)
+
+
+def _visible_candidate_fields(
+    fields: dict[str, Any], role_type: str, config: MarketplaceConfig
+) -> dict[str, Any]:
+    """What a deal principal may read of a facilitator candidate: what anyone may read of a
+    stranger (``visible_fields``, relation ``other``), since a candidate has opted in to
+    nothing yet. A type with no schema shows nothing."""
+    from app.engine.visibility_engine import visible_fields
+
+    return visible_fields(config, {"participant_type": role_type, "fields": fields or {}}, "other")
+
+
+def _candidate_entry(
+    *, profile_id: Any, user_id: Any, score: float, fields: dict[str, Any],
+    role_type: str, config: MarketplaceConfig,
+) -> dict[str, Any]:
+    """One candidate as it may be returned or stored. Availability is derived from the
+    visible fields only, so it can never carry a value the viewer may not read."""
+    visible = _visible_candidate_fields(fields, role_type, config)
+    entry: dict[str, Any] = {"profile_id": profile_id, "user_id": user_id, "score": score, "fields": visible}
+    availability = _facilitator_availability(visible)
+    if availability:
+        entry["availability"] = availability
+    return entry
+
+
+def _visible_slots(slots: list[dict[str, Any]], config: MarketplaceConfig) -> list[dict[str, Any]]:
+    """Facilitator slots as a deal view returns them: stored candidates are filtered on read,
+    which also covers candidates stored before they were filtered on write."""
+    out = []
+    for slot in slots:
+        cands = slot.get("candidates")
+        if cands:
+            role_type = str(slot.get("role_type", ""))
+            slot = {**slot, "candidates": [
+                _candidate_entry(profile_id=c.get("profile_id"), user_id=c.get("user_id"),
+                                 score=c.get("score", 0), fields=c.get("fields") or {},
+                                 role_type=role_type, config=config)
+                for c in cands]}
+        out.append(slot)
+    return out
+
+
 async def search_facilitators(
     deal: dict[str, Any], role_type: str, config: MarketplaceConfig, *, limit: int = 5
 ) -> list[dict[str, Any]]:
@@ -836,20 +883,16 @@ async def search_facilitators(
     except Exception:
         logger.info("facilitator search unavailable", exc_info=True)
         return []
-    out: list[dict[str, Any]] = []
-    for h in hits:
-        prof = h.get("profile") or {}
-        fields = prof.get("fields") or {}
-        entry: dict[str, Any] = {
-            "profile_id": h.get("id"),
-            "user_id": prof.get("user_id"),
-            "score": round(float(h.get("score", 0)), 3),
-            "fields": fields,
-        }
-        availability = _facilitator_availability(fields)
-        if availability:
-            entry["availability"] = availability
-        out.append(entry)
+    out: list[dict[str, Any]] = [
+        _candidate_entry(
+            profile_id=h.get("id"),
+            user_id=(h.get("profile") or {}).get("user_id"),
+            score=round(float(h.get("score", 0)), 3),
+            fields=(h.get("profile") or {}).get("fields") or {},
+            role_type=role_type, config=config,
+        )
+        for h in hits
+    ]
     # Semantic score leads; among near-ties (rounded to 3dp above, so real ties are
     # common) the more available candidate breaks it (GAP-19) — this path previously
     # left vector order untouched, so availability never affected it at all.
@@ -858,10 +901,11 @@ async def search_facilitators(
 
 
 async def search_facilitators_by_name(
-    role_type: str, name: str, *, limit: int = 10
+    role_type: str, name: str, config: MarketplaceConfig, *, limit: int = 10
 ) -> list[dict[str, Any]]:
     """Find facilitator profiles of ``role_type`` whose company name matches ``name``
-    (case-insensitive substring). A direct lookup — no semantic ranking. Non-fatal → []."""
+    (case-insensitive substring). A direct lookup — no semantic ranking. Non-fatal → [].
+    Matches only a company name the caller may read, so a hidden one cannot be guessed."""
     needle = name.strip().lower()
     if not needle:
         return []
@@ -874,19 +918,15 @@ async def search_facilitators_by_name(
         return []
     out: list[dict[str, Any]] = []
     for prof in profiles:
-        fields = prof.get("fields") or {}
-        company = str(fields.get("company_name") or "")
+        visible = _visible_candidate_fields(prof.get("fields") or {}, role_type, config)
+        company = str(visible.get("company_name") or "")
         if needle in company.lower():
-            entry: dict[str, Any] = {
-                "profile_id": prof.get("_id") or prof.get("id"),
-                "user_id": prof.get("user_id"),
-                "score": 1.0 if company.lower() == needle else 0.9,
-                "fields": fields,
-            }
-            availability = _facilitator_availability(fields)
-            if availability:
-                entry["availability"] = availability
-            out.append(entry)
+            out.append(_candidate_entry(
+                profile_id=prof.get("_id") or prof.get("id"),
+                user_id=prof.get("user_id"),
+                score=1.0 if company.lower() == needle else 0.9,
+                fields=visible, role_type=role_type, config=config,
+            ))
         if len(out) >= limit:
             break
     # Best (exact) matches first; among ties, the more available candidate breaks
@@ -902,7 +942,10 @@ async def _autofill_facilitator_candidates(deal: dict[str, Any], config: Marketp
     """Search candidates for each still-needed facilitator slot and attach them (trigger)."""
     slots = list(deal.get("facilitator_slots", []))
     changed = False
+    facilitator_types = _facilitator_types(config)
     for slot in slots:
+        if slot.get("role_type") not in facilitator_types:
+            continue
         if slot.get("status") == "needed" and not slot.get("candidates"):
             cands = await search_facilitators(deal, slot["role_type"], config, limit=5)
             if cands:
@@ -921,8 +964,9 @@ async def facilitator_candidates(
     by company name; otherwise rank semantically against the deal's story."""
     deal = await _get_or_404(deal_id)
     _assert_principal(deal, user["_id"])
+    _assert_facilitator_type(role_type, config)
     if name and name.strip():
-        candidates = await search_facilitators_by_name(role_type, name)
+        candidates = await search_facilitators_by_name(role_type, name, config)
     else:
         candidates = await search_facilitators(deal, role_type, config)
     return {"role_type": role_type, "candidates": candidates}
@@ -997,6 +1041,9 @@ async def set_facilitator(deal_id: str, user: dict[str, Any], req: Any, config: 
     deal = await _get_or_404(deal_id)
     _assert_principal(deal, user["_id"])
     _assert_not_terminal(deal)
+    _assert_facilitator_type(req.role_type, config)
+    if req.user_id is not None:
+        await _assert_active_facilitator(req.user_id, req.role_type)
 
     slots = list(deal.get("facilitator_slots", []))
     slot = next((s for s in slots if s.get("role_type") == req.role_type), None)
@@ -1236,11 +1283,20 @@ async def _party_labels(deal: dict[str, Any], config: MarketplaceConfig) -> dict
     from app.modules.profiles.labels import party_label
     from app.modules.profiles.repository import get_profile_by_user
 
+    from app.engine.visibility_engine import Relation, visible_fields
+
+    # Every party of the deal reads the same labels, so a label may use only what the parties
+    # may read of each other: public fields, and contact and shared ones once opted in.
+    final = _final_level(config)
     out: dict[str, str] = {}
     for p in deal.get("parties", []):
         prof = await get_profile_by_user(p.get("user_id"))
         if prof:
-            out[p["user_id"]] = party_label(config, {**prof, "participant_type": p.get("participant_type")})
+            as_party = {**prof, "participant_type": p.get("participant_type")}
+            relation: Relation = ("counterparty_revealed"
+                        if deal.get("disclosure_level") == final and p.get("user_id") in story.active_party_ids(deal)
+                        else "other")
+            out[p["user_id"]] = party_label(config, {**as_party, "fields": visible_fields(config, as_party, relation)})
     return out
 
 
@@ -1250,14 +1306,41 @@ async def _labelled(deal: dict[str, Any], config: MarketplaceConfig) -> dict[str
     from app.modules.profiles.labels import type_name
 
     first = _disclosure_levels(config)[0]
-    names = await _party_labels(deal, config) if deal.get("disclosure_level", first) != first else {}
+    past_first = deal.get("disclosure_level", first) != first
+    names = await _party_labels(deal, config) if past_first else {}
     parties = []
     for p in deal.get("parties", []):
         q = {**p, "type_label": type_name(config, p.get("participant_type") or "")}
         if p.get("user_id") in names:
             q["display_name"] = names[p["user_id"]]
         parties.append(q)
+    await _party_pictures(deal, parties, config, past_first)
     return {**deal, "parties": parties}
+
+
+async def _party_pictures(
+    deal: dict[str, Any], parties: list[dict[str, Any]], config: MarketplaceConfig, past_first: bool
+) -> None:
+    """Each party's ``picture`` (files/picture.py). At the first, anonymous stage there is none:
+    a picture identifies the party as surely as the name that stage leaves out."""
+    from app.engine.visibility_engine import Viewer, visible_fields
+    from app.modules.files.picture import attach_pictures, no_picture
+    from app.modules.profiles.repository import get_profile_by_user
+
+    if not past_first:
+        for q in parties:
+            q["picture"] = no_picture()
+        return
+    rows = []
+    for q in parties:
+        prof = await get_profile_by_user(str(q.get("user_id") or "")) or {}
+        as_party = {**prof, "participant_type": q.get("participant_type") or ""}
+        # Every party reads the same pictures: public fields only, which is where the mark is.
+        rows.append(({"participant_type": as_party["participant_type"],
+                      "fields": visible_fields(config, as_party, "other") if prof else {}}, prof, q))
+    await attach_pictures(config, Viewer(), [(e, p) for e, p, _ in rows], deal_revealed=True)
+    for entry, _, q in rows:
+        q["picture"] = entry["picture"]
 
 
 async def _synthetic_parties(deal: dict[str, Any]) -> bool:

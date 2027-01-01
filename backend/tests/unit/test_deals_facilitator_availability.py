@@ -7,9 +7,28 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from app.core.marketplace_config import FieldDefinition, ProfileSchema, ProfileSection, load_marketplace_config
 from app.modules.deals import service
 
 NOW = datetime(2026, 9, 8, tzinfo=timezone.utc)
+
+
+def _inspector_market():
+    """A market whose ``inspector`` facilitator shows its availability publicly. Candidates are
+    filtered by visibility before availability is read, so these tests need fields a deal
+    principal may see; what is hidden is tested in test_deals_facilitator_visibility.py."""
+    from pathlib import Path
+
+    config = load_marketplace_config(Path(__file__).resolve().parents[1] / "test_config" / "talent.yaml")
+    config.profile_schemas["inspector"] = ProfileSchema(sections=[ProfileSection(name="Inspector", fields=[
+        FieldDefinition(name="company_name", label="Company", type="text", visibility="public"),
+        FieldDefinition(name="queue_depth", label="Queue", type="number", visibility="public"),
+        FieldDefinition(name="available_from", label="From", type="date", visibility="public"),
+    ])])
+    return config
+
+
+CONFIG = _inspector_market()
 
 
 # ── _facilitator_availability (pure) ──────────────────────────────────────────
@@ -107,7 +126,7 @@ async def test_search_facilitators_breaks_tied_scores_by_shorter_queue():
          patch("app.modules.ai.embedding_client.get_embedding", new=AsyncMock(return_value=[0.1])), \
          patch("app.modules.discovery.vector_service.search_profile_vectors_strict",
                new=AsyncMock(return_value=hits)):
-        results = await service.search_facilitators({"_id": "d1", "context": "x"}, "inspector", config=None)
+        results = await service.search_facilitators({"_id": "d1", "context": "x"}, "inspector", config=CONFIG)
     assert [r["profile_id"] for r in results] == ["fast", "slow"]
 
 
@@ -123,7 +142,7 @@ async def test_search_facilitators_preserves_vector_order_when_scores_differ():
          patch("app.modules.ai.embedding_client.get_embedding", new=AsyncMock(return_value=[0.1])), \
          patch("app.modules.discovery.vector_service.search_profile_vectors_strict",
                new=AsyncMock(return_value=hits)):
-        results = await service.search_facilitators({"_id": "d1", "context": "x"}, "inspector", config=None)
+        results = await service.search_facilitators({"_id": "d1", "context": "x"}, "inspector", config=CONFIG)
     assert [r["profile_id"] for r in results] == ["best_match", "more_available"]
 
 
@@ -140,7 +159,7 @@ def _profile(pid: str, company: str, queue_depth: float | None = None) -> dict:
 async def test_search_by_name_surfaces_availability_on_candidates():
     profiles = [_profile("p1", "Acme Inspectors", queue_depth=8)]
     with patch("app.modules.profiles.repository.list_profiles", new=AsyncMock(return_value=profiles)):
-        results = await service.search_facilitators_by_name("inspector", "Acme")
+        results = await service.search_facilitators_by_name("inspector", "Acme", CONFIG)
     assert results[0]["availability"] == {"queue_depth": 8}
 
 
@@ -152,7 +171,7 @@ async def test_search_by_name_breaks_score_ties_by_shorter_queue():
         _profile("fast", "Inspect Co Fast", queue_depth=2),
     ]
     with patch("app.modules.profiles.repository.list_profiles", new=AsyncMock(return_value=profiles)):
-        results = await service.search_facilitators_by_name("inspector", "Inspect")
+        results = await service.search_facilitators_by_name("inspector", "Inspect", CONFIG)
     assert [r["profile_id"] for r in results] == ["fast", "slow"]
 
 
@@ -165,7 +184,7 @@ async def test_search_by_name_candidate_without_availability_sorts_after_none_mi
         _profile("unknown", "Beta Labs Two"),
     ]
     with patch("app.modules.profiles.repository.list_profiles", new=AsyncMock(return_value=profiles)):
-        results = await service.search_facilitators_by_name("inspector", "Beta")
+        results = await service.search_facilitators_by_name("inspector", "Beta", CONFIG)
     assert [r["profile_id"] for r in results] == ["known", "unknown"]
 
 
@@ -181,5 +200,5 @@ async def test_search_by_name_available_from_only_no_longer_ties_with_no_data():
         }},
     ]
     with patch("app.modules.profiles.repository.list_profiles", new=AsyncMock(return_value=profiles)):
-        results = await service.search_facilitators_by_name("inspector", "Gamma")
+        results = await service.search_facilitators_by_name("inspector", "Gamma", CONFIG)
     assert [r["profile_id"] for r in results] == ["has_date", "no_data"]

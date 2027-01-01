@@ -39,8 +39,8 @@ async def create_deal(
 
 
 @router.get("")
-async def list_deals(user: dict = Depends(get_current_user)):
-    return await service.list_deals(user)
+async def list_deals(user: dict = Depends(get_current_user), config: MarketplaceConfig = Depends(get_config)):
+    return await service.list_deals(user, config)
 
 
 @router.post("/reminders/run")

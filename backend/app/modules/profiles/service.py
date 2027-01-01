@@ -12,16 +12,15 @@ from pydantic import ValidationError
 from app.core.config import settings
 from app.core.database import get_collection
 from app.core.exceptions import AppError, ConflictError, ForbiddenError, NotFoundError
-from app.core.marketplace_config import MarketplaceConfig, get_marketplace_config
+from app.core.marketplace_config import FieldDefinition, IMAGE_FIELD, MarketplaceConfig, get_marketplace_config
 from app.core.security import hash_password
 
 import logging
 from app.core.queue import enqueue_job
 from app.modules.activity import service as activity
 from app.engine.schema_engine import compute_completeness, validate_profile_fields
-from app.engine.visibility_engine import ViewerTier, filter_fields, get_viewer_tier
+from app.engine.visibility_engine import SHARING_KEY, Relation, Viewer, relation_to, visible_fields
 from app.modules.auth import repository as auth_repo
-from app.modules.deals.service import is_sealed_from
 from app.modules.discovery.materiality import material_changes
 from app.modules.files import repository as files_repo
 from app.modules.files import service as files_service
@@ -318,7 +317,7 @@ async def get_my_profile(user: dict, config: MarketplaceConfig) -> dict:
     profile = await repo.get_profile_by_user(user_id)
     if not profile:
         raise NotFoundError("No profile found")
-    return _profile_response(profile, config, "owner")
+    return await _with_picture(_profile_response(profile, config, "owner"), profile, config, Viewer.of(user))
 
 
 async def get_profile(
@@ -331,29 +330,26 @@ async def get_profile(
     if not profile or profile["participant_type"] != type_slug:
         raise NotFoundError("Profile not found")
 
-    is_owner = current_user is not None and str(current_user["_id"]) == profile["user_id"]
-    is_admin = current_user is not None and current_user.get("role") == "admin"
-    tier = get_viewer_tier(
-        is_authenticated=current_user is not None,
-        is_owner=is_owner,
-        is_admin=is_admin,
-    )
-    if tier != "owner" and profile.get("status") != "active":
+    # What this viewer may read of the profile (engine/visibility_engine.py): the owner and
+    # admins everything; another person its public fields, and more only once the two have
+    # opted in to each other on a deal.
+    relation = await relation_to(Viewer.of(current_user), str(profile["user_id"]), config)
+    if relation not in ("owner", "admin") and profile.get("status") != "active":
         raise NotFoundError("Profile not found")
-    if tier != "owner" and not is_admin:
+    if relation not in ("owner", "admin"):
         from app.modules.profiles.privacy import guard_view
 
         await guard_view(profile, current_user)  # hidden from this viewer by name: reads as missing
-    if tier == "authenticated" and current_user is not None and await is_sealed_from(
-        str(current_user["_id"]), profile["user_id"], config
-    ):
-        # Confidential-matching disclosure protocol overrides the ordinary
-        # "authenticated -> protected" policy: this viewer and this profile's
-        # owner are counterparties on a deal whose disclosure hasn't advanced to
-        # a mutual reveal yet, so protected fields must stay sealed between them
-        # specifically — even though either would see them on an unrelated profile.
-        tier = "sealed"
-    return _profile_response(profile, config, tier)
+    return await _with_picture(_profile_response(profile, config, relation), profile, config,
+                               Viewer.of(current_user))
+
+
+async def _with_picture(out: dict, profile: dict, config: MarketplaceConfig, viewer: Viewer) -> dict:
+    """The response with the picture beside the profile (files/picture.py)."""
+    from app.modules.files.picture import attach_pictures
+
+    await attach_pictures(config, viewer, [(out, profile)])
+    return out
 
 
 async def update_profile(
@@ -404,12 +400,19 @@ def _empty(value: Any) -> bool:
     return value in (None, "", []) or (isinstance(value, str) and not value.strip())
 
 
+def _answerable_fields(config: MarketplaceConfig, pt: str) -> list[FieldDefinition]:
+    """The fields a participant fills in by answering. Not the picture (``profile_image``): the
+    engine gives every schema one and a generator or an upload fills it, so it is never asked
+    for and doesn't count against a profile's strength."""
+    schema = config.profile_schemas.get(pt)
+    return [f for f in (schema.all_fields if schema else []) if f.name != IMAGE_FIELD]
+
+
 def _profile_strength(config: MarketplaceConfig, pt: str, fields: dict) -> int:
     """A 0-100 'profile strength' over ALL schema fields (required + optional). Distinct from
     onboarding `completeness` (required-only): strength keeps improving as optional detail is
     added, which is what the clarify loop drives — so answering a question always moves it."""
-    schema = config.profile_schemas.get(pt)
-    all_fields = list(schema.all_fields) if schema else []
+    all_fields = _answerable_fields(config, pt)
     if not all_fields:
         return 100
     filled = sum(1 for f in all_fields if not _empty(fields.get(f.name)))
@@ -431,8 +434,7 @@ async def next_clarification(user: dict, config: MarketplaceConfig) -> dict:
             raise NotFoundError("No profile or draft to clarify — register first")
         profile = _draft_response(draft)
     fields = (profile or {}).get("fields", {}) or {}
-    schema = config.profile_schemas.get(pt)
-    all_fields = list(schema.all_fields) if schema else []
+    all_fields = _answerable_fields(config, pt)
     strength = _profile_strength(config, pt, fields)
 
     # A field extracted with low confidence is worth more than an empty optional one:
@@ -988,12 +990,32 @@ def _draft_response(draft: dict) -> dict:
     }
 
 
-def _profile_response(profile: dict, config: MarketplaceConfig, tier: ViewerTier) -> dict:
-    pt = profile["participant_type"]
-    schema = config.profile_schemas.get(pt)
-    filtered = filter_fields(schema, profile["fields"], tier) if schema else profile["fields"]
+async def update_sharing(user: dict, type_slug: str, config: MarketplaceConfig, on_opt_in: list[str]) -> dict:
+    """Set the protected fields the owner shares at opt-in. Only protected fields of their own
+    type may be listed: public ones are shown already and private ones never are."""
+    from app.engine.visibility_engine import ON_OPT_IN, shareable_fields
 
-    can_view_ai = tier == "owner"
+    profile = await repo.get_profile_by_user(str(user["_id"]))
+    if not profile or profile["participant_type"] != type_slug:
+        raise NotFoundError("Profile not found")
+    schema = config.profile_schemas.get(type_slug)
+    allowed = shareable_fields(schema) if schema else set()
+    wanted = list(dict.fromkeys(on_opt_in))
+    refused = [name for name in wanted if name not in allowed]
+    if refused:
+        raise AppError(
+            "Only protected fields can be shared at opt-in; not: " + ", ".join(refused), status_code=422
+        )
+    sharing = {**(profile.get(SHARING_KEY) or {}), ON_OPT_IN: wanted}
+    updated = await repo.update_profile(str(profile["_id"]), {SHARING_KEY: sharing})
+    return _profile_response(updated or {**profile, SHARING_KEY: sharing}, config, "owner")
+
+
+def _profile_response(profile: dict, config: MarketplaceConfig, relation: Relation) -> dict:
+    pt = profile["participant_type"]
+    filtered = visible_fields(config, profile, relation)
+
+    can_view_ai = relation in ("owner", "admin")
     return {
         "id": str(profile["_id"]),
         "user_id": profile["user_id"],
@@ -1007,10 +1029,12 @@ def _profile_response(profile: dict, config: MarketplaceConfig, tier: ViewerTier
             str(profile.get("ai_profile_updated_at", "")) if profile.get("ai_profile_updated_at") else None
         ),
         "completeness": profile.get("completeness", 0),
+        # What the owner chose to share once both sides opt in (PUT .../me/sharing).
+        SHARING_KEY: (profile.get(SHARING_KEY) or {}) if can_view_ai else None,
         # Own-voice intake provenance (GAP-11) — the raw submission and per-field
         # confidence. Owner-only, like the AI profile above: the raw prose is what the
         # participant said before any visibility filtering, so exposing it to another
-        # viewer would route around `filter_fields` entirely. The clarify loop reads it
+        # viewer would route around `visible_fields` entirely. The clarify loop reads it
         # through this projection, so omitting it silently disables confirmation questions.
         INTAKE_KEY: profile.get(INTAKE_KEY) if can_view_ai else None,
         "created_at": str(profile.get("created_at", "")),
