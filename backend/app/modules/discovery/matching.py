@@ -23,12 +23,24 @@ from app.engine.visibility_engine import Viewer, relations_to, visible_fields
 from app.modules.files.picture import attach_pictures
 from app.modules.discovery import vector_service
 from app.modules.discovery.match_story import build_match_story
+from app.modules.discovery.scoring import (
+    FIELD_OVERLAP_WEIGHT,
+    VECTOR_WEIGHT,
+    score_pair,
+)
 from app.modules.knowledge import active_escape_hatches, maybe_record_gate_gap
 from app.modules.profiles import repository as profiles_repo
 
-# Composite score weights. Sum to 1.0; tunable per marketplace later (see Cosolvent-ROADMAP.md §4.2).
-VECTOR_WEIGHT = 0.7
-FIELD_OVERLAP_WEIGHT = 0.3
+# Re-exported for callers that read the legacy blend's weights from this module;
+# they are defined in discovery/scoring.py, which owns the arithmetic.
+__all__ = [
+    "FIELD_OVERLAP_WEIGHT",
+    "VECTOR_WEIGHT",
+    "match_report",
+    "pair_block_reason",
+    "pair_route",
+    "suggested_matches",
+]
 
 MAX_LIMIT = 100
 
@@ -121,13 +133,23 @@ async def suggested_matches(
         if not is_admin and hides_from(cand_profile, profile_id):
             continue
 
+        # The arithmetic lives in discovery/scoring.py so the background matcher
+        # scores an identical pair identically. Everything viewer-dependent --
+        # the privacy check above, the field filtering below -- stays here.
+        scored = score_pair(
+            config,
+            match_profile=match_profile,
+            self_fields=self_fields,
+            cand_fields=cand_fields,
+            vector_score=vector_score,
+            hatches_by_gate=hatches_by_gate,
+        )
+
         # GAP-18b: the symmetric blocker screen runs before anything else. A candidate
         # it excludes is dropped silently -- not added to `results` or `gated` -- so it
         # is indistinguishable, on either side, from a candidate the vector search never
         # surfaced. See BlockerRule's docstring for why that symmetry is the point.
-        if match_profile is not None and _blocked_by_screen(
-            self_fields, cand_fields, match_profile.blocker_screen
-        ):
+        if scored.blocked:
             continue
 
         filtered_fields = visible_fields(
@@ -139,81 +161,24 @@ async def suggested_matches(
             "id": cand["id"],
             "participant_type": resolved_target,
             "fields": filtered_fields,
+            "score": scored.score,
+            "score_breakdown": scored.breakdown,
         }
 
-        if match_profile is None:
-            overlap = _compute_field_overlap(config.discovery.filter_fields, self_fields, cand_fields)
-            composite = VECTOR_WEIGHT * vector_score + FIELD_OVERLAP_WEIGHT * overlap
-            entry["score"] = round(composite, 6)
-            entry["score_breakdown"] = {
-                "vector": round(vector_score, 6),
-                "field_overlap": round(overlap, 6),
-                "vector_weight": VECTOR_WEIGHT,
-                "field_overlap_weight": FIELD_OVERLAP_WEIGHT,
-            }
-            results.append(entry)
-            continue
-
-        # Config-driven scoring: composite = vector_weight·vector + Σ slot.weight·slot_score.
-        composite = match_profile.vector_weight * vector_score
-        slot_detail: dict[str, Any] = {}
-        for slot in match_profile.slots:
-            if slot.comparator == "reachability":
-                s, how = reach_score(slot, self_fields, cand_fields)
-                slot_detail[slot.name] = {"score": round(s, 6), "weight": slot.weight, "reason": how}
-            else:
-                s = _slot_score(slot.comparator, self_fields, cand_fields, slot.fields)
-                slot_detail[slot.name] = {"score": round(s, 6), "weight": slot.weight}
-            composite += slot.weight * s
-
-        # GAP-18c: modifiers add on top of the weighted budget -- never subtract, so
-        # a candidate with no evidence scores exactly as if the modifier didn't exist,
-        # never worse. Clamp the composite afterward since it can now exceed 1.0.
-        modifier_detail: dict[str, Any] = {}
-        for modifier in match_profile.modifiers:
-            applied = cand_fields.get(modifier.field) not in (None, "", [], False)
-            bonus = modifier.max_bonus if applied else 0.0
-            composite += bonus
-            modifier_detail[modifier.name] = {"applied": applied, "bonus": bonus}
-        composite = min(composite, 1.0)
-
-        gate_results = _evaluate_gates(
-            cand_fields, match_profile.hard_gates, hatches_by_gate, self_fields
-        )
-        entry["score"] = round(composite, 6)
-        entry["score_breakdown"] = {
-            "vector": round(vector_score, 6),
-            "vector_weight": match_profile.vector_weight,
-            "slots": slot_detail,
-            "modifiers": modifier_detail,
-            "gates": gate_results,
-        }
-
-        unlocked = [g for g in gate_results if g.get("unlocked")]
-        if unlocked:
+        if scored.unlocked_gates:
             # The "Match is unlocked!" moment: a gate that would have excluded this
             # candidate was satisfied by an escape hatch's alternative-compliance path.
-            entry["unlocked_gates"] = [
-                {
-                    "name": g["name"],
-                    "rationale": g["unlocked_by"].get("rationale", ""),
-                    # The citation travels with the unlock, not just the internal
-                    # decision — a route nobody can see is a route nobody can check.
-                    "granting_authority": g["unlocked_by"].get("granting_authority"),
-                    "edition": g["unlocked_by"].get("edition"),
-                }
-                for g in unlocked
-            ]
+            entry["unlocked_gates"] = scored.unlocked_gates
 
-        failures = [g for g in gate_results if not g["passed"]]
-        if failures:
+        if scored.gate_failures:
             # A hard-gate failure (with no unlocking hatch) excludes the candidate from
             # the ranked list, but it is returned (flagged, with reasons) so the "why
             # gated out" is visible — and it feeds the Loop-2 pull signal below.
             entry["gated"] = True
-            entry["gate_failures"] = [g["name"] for g in failures]
-            for g in failures:
-                blocked_gates.setdefault(g["name"], g["reason"] or "")
+            entry["gate_failures"] = scored.gate_failures
+            for g in scored.gate_results:
+                if not g["passed"]:
+                    blocked_gates.setdefault(g["name"], g["reason"] or "")
             gated.append(entry)
         else:
             results.append(entry)

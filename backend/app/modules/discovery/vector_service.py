@@ -164,6 +164,38 @@ async def get_profile_embedding(profile_id: str) -> list[float] | None:
     return [float(v) for v in raw]
 
 
+async def similarity_to_profiles(
+    embedding: list[float], profile_ids: list[str]
+) -> dict[str, float]:
+    """Cosine similarity from ``embedding`` to each named profile's stored vector.
+
+    ``find_similar_profiles`` answers "who is nearest", which is the wrong question
+    once both sides of the pair are already known: deferred matching scores a
+    specific interest against a specific arrival. Running a top-k search and hoping
+    the pair falls inside k would silently drop matches below the cutoff.
+
+    One round trip for the whole set. A profile with no stored vector is absent from
+    the result rather than scored zero -- not indexed is not the same as not similar,
+    and the caller must be able to tell the difference and retry later.
+    """
+    if not profile_ids:
+        return {}
+    uuids = [u for u in (_to_uuid(pid) for pid in profile_ids) if u is not None]
+    if not uuids:
+        return {}
+    distance = profile_vectors.c.embedding.cosine_distance(embedding)
+    async with session_scope() as session:
+        rows = (
+            await session.execute(
+                select(
+                    profile_vectors.c.profile_id,
+                    (1 - distance).label("score"),
+                ).where(profile_vectors.c.profile_id.in_(uuids))
+            )
+        ).all()
+    return {str(r.profile_id): float(r.score) for r in rows}
+
+
 async def find_similar_profiles(
     *,
     embedding: list[float],

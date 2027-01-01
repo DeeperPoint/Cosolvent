@@ -17,7 +17,7 @@ from sqlalchemy import (
     UniqueConstraint,
     text,
 )
-from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR, UUID
+from sqlalchemy.dialects.postgresql import DOUBLE_PRECISION, JSONB, TSVECTOR, UUID
 
 metadata = MetaData()
 
@@ -211,6 +211,95 @@ escape_hatches = Table(
     Column("evidence_status", Text, nullable=False, server_default=text("'unconfirmed'")),
     Column("hatch_metadata", JSONB, nullable=False, server_default=text("'{}'::jsonb")),
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=text("NOW()")),
+)
+
+
+# Deferred matching: a participant's interest outlives the request that expressed it.
+#
+# Matching was computed inside a search request and thrown away. That answers "who
+# matches me now" and cannot answer "tell me when someone does", so a supplier who
+# arrives in March never reaches a buyer who looked in January. These two tables are
+# the memory that makes the second question answerable.
+#
+# `expires_at` is the load-bearing column, not a housekeeping one. The dynamic-matching
+# literature splits on whether to match greedily or wait to thicken the market, and the
+# deciding variable is what you know about how long a participant stays available
+# (Bäumler et al., EC'23). Here that is not unknown and not elicited: capacity for Q3 is
+# available until Q3, a harvest until it is sold. Because the bound is known, matching on
+# arrival is near-optimal and no waiting policy is needed -- which is why there is no
+# batching window anywhere in this feature.
+standing_interests = Table(
+    "standing_interests",
+    metadata,
+    Column("id", UUID(as_uuid=True), primary_key=True, default=uuid.uuid4),
+    Column(
+        "profile_id",
+        UUID(as_uuid=True),
+        ForeignKey("profiles.id", ondelete="CASCADE"),
+        nullable=False,
+    ),
+    # The owner's own type, denormalized so the sweep can select a batch without
+    # joining profiles for every row.
+    Column("participant_type", Text, nullable=False),
+    # The counterpart type sought. Matching is directional: this is the type whose
+    # arrivals should be scored against this interest.
+    Column("target_type", Text, nullable=False),
+    # Structured conditions, same shape as a search's filters.
+    Column("criteria", JSONB, nullable=False, server_default=text("'{}'::jsonb")),
+    # Below this composite score a candidate is not recorded at all. Per-interest
+    # because one participant may be broad about one need and narrow about another.
+    Column("min_score", DOUBLE_PRECISION, nullable=False, server_default=text("0.0")),
+    Column("status", Text, nullable=False, server_default=text("'active'")),
+    # The known availability bound. NULL means open-ended.
+    Column("expires_at", DateTime(timezone=True), nullable=True),
+    # Sweep cursor: the high-water mark of candidate `updated_at` already considered.
+    # NULL means never swept, so the first sweep considers the whole target population.
+    Column("last_swept_at", DateTime(timezone=True), nullable=True),
+    Column("created_at", DateTime(timezone=True), nullable=False, server_default=text("NOW()")),
+    Column("updated_at", DateTime(timezone=True), nullable=False, server_default=text("NOW()")),
+)
+
+# One row per (interest, candidate) that scored at or above the interest's threshold.
+#
+# The unique constraint is the dedup guarantee and it is deliberately in the database
+# rather than in the services. The arrival path and the sweep can race on the same pair
+# -- that is by design, the sweep exists to catch what arrival missed -- and only a
+# constraint makes the loser of that race a silent no-op instead of a second
+# notification to a participant.
+interest_matches = Table(
+    "interest_matches",
+    metadata,
+    Column("id", UUID(as_uuid=True), primary_key=True, default=uuid.uuid4),
+    Column(
+        "interest_id",
+        UUID(as_uuid=True),
+        ForeignKey("standing_interests.id", ondelete="CASCADE"),
+        nullable=False,
+    ),
+    # The interest owner, denormalized so "my matches" needs no join.
+    Column("profile_id", UUID(as_uuid=True), nullable=False),
+    Column(
+        "candidate_profile_id",
+        UUID(as_uuid=True),
+        ForeignKey("profiles.id", ondelete="CASCADE"),
+        nullable=False,
+    ),
+    Column("score", DOUBLE_PRECISION, nullable=False),
+    Column("score_breakdown", JSONB, nullable=False, server_default=text("'{}'::jsonb")),
+    # new -> notified -> seen -> dismissed, or stale when a profile edit invalidated it.
+    Column("state", Text, nullable=False, server_default=text("'new'")),
+    # Which code scored this row (discovery/scoring.py SCORER_VERSION). Without it a
+    # scoring change leaves the table holding two incompatible score populations with
+    # no way to tell them apart.
+    Column("scorer_version", Text, nullable=False, server_default=text("'1'")),
+    # Which path wrote it: "arrival" or "sweep". The ratio is the measurement that says
+    # whether the sweep is still earning its keep.
+    Column("matched_by", Text, nullable=False, server_default=text("'arrival'")),
+    Column("matched_at", DateTime(timezone=True), nullable=False, server_default=text("NOW()")),
+    Column("updated_at", DateTime(timezone=True), nullable=False, server_default=text("NOW()")),
+    UniqueConstraint(
+        "interest_id", "candidate_profile_id", name="uq_interest_matches_interest_candidate"
+    ),
 )
 
 

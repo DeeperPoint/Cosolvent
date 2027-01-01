@@ -8,8 +8,15 @@ from app.core.exceptions import AppError, ForbiddenError, TooManyRequestsError, 
 from app.modules.auth import audit
 from app.core.marketplace_config import MarketplaceConfig
 from app.modules.auth.signup_policy import public_application_allowed
+from app.modules.discovery import interests as discovery_interests
 from app.modules.discovery import matching as discovery_matching
-from app.modules.discovery.schemas import MatchReportResponse, SuggestedMatchesResponse
+from app.modules.discovery.schemas import (
+    InterestMatch,
+    MatchReportResponse,
+    StandingInterest,
+    StandingInterestRequest,
+    SuggestedMatchesResponse,
+)
 from app.modules.profiles import service
 from app.modules.profiles.register_helpers import ensure_role_matches_route
 from app.modules.profiles.register_request import parse_anonymous_register, parse_authenticated_register_body
@@ -351,4 +358,86 @@ async def match_report(
     _validate_type(type_slug, config)
     return await discovery_matching.match_report(
         config, profile_id=profile_id, type_slug=type_slug, viewer=user, candidate_id=candidate_id,
+    )
+
+
+@router.post(
+    "/{type_slug}/{profile_id}/standing-interests",
+    response_model=StandingInterest,
+    status_code=201,
+)
+async def create_standing_interest(
+    body: StandingInterestRequest,
+    type_slug: str = Path(...),
+    profile_id: str = Path(...),
+    user: dict = Depends(get_current_user),
+    config: MarketplaceConfig = Depends(get_config),
+):
+    """Remember this need so a counterpart arriving later is matched to it.
+
+    ``suggested-matches`` answers "who matches me now" and forgets the question.
+    This records it, so the engine can answer it again when the market changes.
+    Owner or admin only.
+    """
+    _validate_type(type_slug, config)
+    return await discovery_interests.create_interest(
+        config,
+        profile_id=profile_id,
+        type_slug=type_slug,
+        viewer=user,
+        target_type=body.target_type,
+        criteria=body.criteria,
+        min_score=body.min_score,
+        expires_at=body.expires_at,
+    )
+
+
+@router.get(
+    "/{type_slug}/{profile_id}/standing-interests",
+    response_model=list[StandingInterest],
+)
+async def list_standing_interests(
+    type_slug: str = Path(...),
+    profile_id: str = Path(...),
+    status: str | None = Query("active", description="Filter by status; omit for all."),
+    user: dict = Depends(get_current_user),
+    config: MarketplaceConfig = Depends(get_config),
+):
+    _validate_type(type_slug, config)
+    return await discovery_interests.list_interests(
+        profile_id=profile_id, viewer=user, status=status,
+    )
+
+
+@router.delete("/{type_slug}/{profile_id}/standing-interests/{interest_id}", status_code=204)
+async def cancel_standing_interest(
+    type_slug: str = Path(...),
+    profile_id: str = Path(...),
+    interest_id: str = Path(...),
+    user: dict = Depends(get_current_user),
+    config: MarketplaceConfig = Depends(get_config),
+):
+    """Stop watching. The row is kept as cancelled rather than deleted, so the
+    matches already found for it stay readable."""
+    _validate_type(type_slug, config)
+    await discovery_interests.cancel_interest(interest_id=interest_id, viewer=user)
+    return None
+
+
+@router.get(
+    "/{type_slug}/{profile_id}/standing-interest-matches",
+    response_model=list[InterestMatch],
+)
+async def list_interest_matches(
+    type_slug: str = Path(...),
+    profile_id: str = Path(...),
+    state: list[str] | None = Query(None, description="Filter by state: new, notified, seen, dismissed, stale."),
+    limit: int = Query(50, ge=1, le=200),
+    user: dict = Depends(get_current_user),
+    config: MarketplaceConfig = Depends(get_config),
+):
+    """Matches found for this profile's standing interests, newest first."""
+    _validate_type(type_slug, config)
+    return await discovery_interests.list_matches(
+        profile_id=profile_id, viewer=user, states=state, limit=limit,
     )
