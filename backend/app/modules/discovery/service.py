@@ -40,9 +40,8 @@ async def search(
     viewer_tier = _resolve_discovery_viewer_tier(config, viewer)
     search_types = _resolve_search_types(config, participant_type)
     normalized_filters = dict(filters or {})
-    _validate_filters(config, search_types, normalized_filters, viewer_tier)
-
     who = Viewer.of(viewer)
+    _validate_filters(config, search_types, normalized_filters, viewer_tier, is_admin=who.is_admin)
 
     # Plain words ("barley growers in Canada, 500+ tonnes") read into exact conditions on the
     # fields this searcher may read of a stranger (discovery.plain_query): public ones, so a
@@ -254,6 +253,8 @@ def _validate_filters(
     search_types: list[str],
     filters: dict[str, Any],
     viewer_tier: ViewerTier,
+    *,
+    is_admin: bool = False,
 ) -> None:
     if not filters:
         return
@@ -263,13 +264,18 @@ def _validate_filters(
     if unknown:
         raise AppError(f"Unknown filter fields: {', '.join(unknown)}", status_code=422)
 
-    mode = config.discovery.access.anonymous_filter_mode
-    if viewer_tier != "anonymous" or mode == "all":
+    if is_admin:
         return
-    if mode == "none":
-        raise AppError("Anonymous filtering is disabled", status_code=422)
-
-    # public_only mode
+    if viewer_tier == "anonymous":
+        mode = config.discovery.access.anonymous_filter_mode
+        if mode == "all":
+            return
+        if mode == "none":
+            raise AppError("Anonymous filtering is disabled", status_code=422)
+    # A filter runs over every profile of the searched types, so filtering on a field this
+    # searcher can't read of a stranger would tell them its value by who comes back. Under
+    # the ruling of 2026-12-20 a stranger reads public fields only, so a signed-in searcher
+    # (not an admin) filters on public fields only, the same as anonymous ``public_only``.
     for filter_key in filters:
         matching_fields = 0
         for type_slug in search_types:
@@ -281,8 +287,9 @@ def _validate_filters(
                 continue
             matching_fields += 1
             if field.visibility != "public":
+                kind = "Anonymous filter" if viewer_tier == "anonymous" else "Filter"
                 raise AppError(
-                    f"Anonymous filter '{filter_key}' is not allowed (must be public)",
+                    f"{kind} '{filter_key}' is not allowed (must be public)",
                     status_code=422,
                 )
         if matching_fields == 0:
