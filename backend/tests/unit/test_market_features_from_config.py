@@ -91,6 +91,37 @@ def test_short_codes_count_only_when_typed_as_stored():
                 if c.field == "region"]
 
 
+@pytest.mark.parametrize(
+    ("query", "op", "value"),
+    [
+        ("at least 1,500 tonnes", "gte", 1500.0),
+        ("1,500+ tonnes", "gte", 1500.0),
+        ("1,500 tonnes or more", "gte", 1500.0),
+        ("under 1,500 tonnes", "lte", 1500.0),
+        ("up to 10,000 tonnes", "lte", 10000.0),
+        ("1,234,567.5 tonnes", "gte", 1234567.5),
+        ("no more than 500 tonnes", "lte", 500.0),
+        ("not over 500 tonnes", "lte", 500.0),
+        ("no less than 500 tonnes", "gte", 500.0),
+        ("no fewer than 1,500 tonnes", "gte", 1500.0),
+        # unchanged readings
+        ("more than 500 tonnes", "gte", 500.0),
+        ("less than 500 tonnes", "lte", 500.0),
+        ("500 tonnes", "gte", 500.0),
+        ("Canada,500 tonnes", "gte", 500.0),
+    ],
+)
+def test_number_limits_keep_their_size_and_direction(query, op, value):
+    reading = plain_query.interpret(agri(plain_query=PQ), "producer", query, ALLOWED)
+    assert [(c.op, c.values) for c in reading.conditions if c.field == "annual_production"] == [(op, [value])]
+    assert reading.leftover == ""
+
+
+def test_large_numbers_are_shown_back_in_full():
+    reading = plain_query.interpret(agri(plain_query=PQ), "producer", "under 1,500,000 tonnes", ALLOWED)
+    assert reading.understood() == ["at most 1500000 tonnes"]
+
+
 def test_fields_the_searcher_cannot_see_are_never_searched():
     cfg = agri(plain_query=PQ)
     reading = plain_query.interpret(cfg, "producer", "Premium barley", ALLOWED)  # secret_grade is private
