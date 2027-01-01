@@ -75,11 +75,11 @@
 | 🔜 | **Match Rationale Generation** | LLM-generated "why this match" explanations that respect privacy boundaries — never leaking private signals. |
 | 🔜 | **Generative Preference Elicitation** | Conversational discovery of requirements replacing free-text search — the system asks questions to understand what you need. |
 | 🔜 | **Three Search Modes** | Gallery search (public profiles), participant-to-participant match (deep, private signals), and deal-to-facilitator search (deal requirements → service providers). |
-| 🔜 | **Deal Data Model** | Structured deal entity linking principals, facilitators, role slots (needed / searching / proposed / confirmed), product/service, route, volume, timeline, and quality requirements. |
-| 🔜 | **Deal-Triggered Facilitator Search** | When a buyer-seller match progresses to deal structuring, the system automatically searches for facilitators whose capabilities match the deal's requirements. |
-| 🔜 | **Handoff Artifact** | The platform's primary deliverable — a structured output assembled from profiles, matching signals, conversation context, shared documents, facilitator recommendations, and regulatory flags. Admin-configurable template per deployment. |
+| ✅ | **Deal Data Model** | A structured deal record linking the principals and a role slot for each facilitator type (needed / searching / confirmed / waived), with terms such as product, quantity, price and delivery window added as the parties supply them. |
+| ✅ | **Deal-Triggered Facilitator Search** | When both parties accept a version at the deal-details stage, the system searches for facilitators for each open role. Needs an embedding provider. |
+| ✅ | **Handoff Artifact (Deal Brief)** | The platform's primary deliverable: the mutually agreed final version of the match story, rendered as a non-binding summary of the parties, agreed terms, instrument, facilitators, cited reference sources and who acknowledged each stage. Required fields are configurable per deal instrument. |
 | 🔜 | **Asynchronous Brokerage Agents** | AI agents configured per participant with negotiation parameters, authority levels, and persona. Multi-turn, state-persisted conversations across days with human escalation. |
-| 🔜 | **Deal Progression Workflow** | Inquiry → qualification → negotiation → deal structuring → human approval → Handoff Artifact. |
+| ✅ | **Deal Progression Workflow** | Keeps each version of the match story as participants add information and decide: both sides acknowledge, consent moves it from anonymous to named to deal details, and it ends in a Deal Brief both agree to. It records the deal and does not execute it. |
 | 🔜 | **Dynamic Pricing** | Asking prices, transaction history, fair-value estimation from comparables, and confidence-banded price guidance in match results. |
 | 🔜 | **Geographic & Temporal Matching** | Geolocation-aware search with logistics cost estimation, production/availability window overlap scoring, and configurable shipping radii. |
 | 🔜 | **Anticipatory Matching** | Proactive notifications when new listings match a participant's inferred or stated needs — the system reaches out, not just responds. |
